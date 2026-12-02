@@ -33,10 +33,11 @@ namespace qep {
 /**
  * @brief Per-chunk perfect-hash aggregate (the first apply in apply-concat-apply).
  *
- * This stateless transform accepts every column-bearing `logical_table_view` shape and emits an
- * owning, unmasked regular table shaped as `[keys..., partial aggregates...]`. It materializes the
- * unique union of grouping keys and aggregate values, then remaps configured logical indices to
- * materialized table indices. False or null QEP mask entries exclude their rows.
+ * This stateless optional transform accepts every column-bearing `logical_table_view` shape and
+ * emits an owning, unmasked regular table shaped as `[keys..., partial aggregates...]`. It
+ * materializes the unique union of grouping keys and aggregate values, then remaps configured
+ * logical indices to materialized table indices. False or null QEP mask entries exclude their
+ * rows.
  *
  * Group keys and aggregate values must use the fixed-width types supported by the perfect hash. The
  * current perfect-hash implementation does not inspect input column null masks, so key columns and
@@ -56,7 +57,7 @@ namespace qep {
  * receive the supplied resource; the perfect hash retains its existing internal allocation
  * behavior.
  */
-class perfect_hash_partial_aggregate_task : public stateless_transform_task {
+class perfect_hash_partial_aggregate_task : public optional_transform_task {
  public:
   /**
    * @brief Construct a partial perfect-hash aggregate task.
@@ -74,7 +75,7 @@ class perfect_hash_partial_aggregate_task : public stateless_transform_task {
     std::vector<cudf::data_type> output_data_types);
 
   /**
-   * @copydoc gqe::qep::stateless_transform_task::next
+   * @copydoc gqe::qep::optional_transform_task::next
    */
   [[nodiscard]] std::optional<state_container> next(
     state_container_view inputs,

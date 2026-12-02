@@ -28,15 +28,18 @@
 
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <format>
 #include <iterator>
 #include <numeric>
+#include <optional>
 #include <ranges>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -87,7 +90,8 @@ namespace {
  *
  * @throw std::runtime_error if @p segment_bytes cannot hold the header and a page.
  */
-segment_layout plan_single_arena_unplaced(std::size_t segment_bytes)
+segment_layout plan_single_arena_unplaced(std::size_t segment_bytes,
+                                          std::optional<cpu_set> const& /*nodes*/)
 {
   // No topology query, because one unbound arena is the same arrangement on every machine.
   segment_layout layout{
@@ -136,17 +140,34 @@ segment_layout plan_single_arena_unplaced(std::size_t segment_bytes)
  * the header and a page for every arena.
  * @throw std::system_error if NUMA memory policy discovery fails.
  */
-[[nodiscard]] segment_layout plan_per_node_arenas_bound_overflow(std::size_t segment_bytes)
+[[nodiscard]] segment_layout plan_per_node_arenas_bound_overflow(
+  std::size_t segment_bytes, std::optional<cpu_set> const& /*nodes*/)
 {
   auto const max_numa_node = ::numa_max_node();
-  auto const usable_nodes  = utility::cpu_bearing_numa_nodes();
+  return detail::plan_bound_arenas(segment_bytes,
+                                   utility::cpu_bearing_numa_nodes().ids(),
+                                   static_cast<std::size_t>(max_numa_node) + 1,
+                                   ::numa_distance);
+}
 
-  std::vector<int> arena_nodes;
-  std::ranges::copy_if(std::views::iota(0, max_numa_node + 1),
-                       std::back_inserter(arena_nodes),
-                       [&](int node) { return usable_nodes.contains(node); });
-  return detail::plan_bound_arenas(
-    segment_bytes, arena_nodes, static_cast<std::size_t>(max_numa_node) + 1, ::numa_distance);
+/// Return the nodes a bound segment may use. An empty @p nodes is rejected whatever the host
+/// offers, so it skips discovery.
+[[nodiscard]] cpu_set permitted_bound_nodes(std::optional<cpu_set> const& nodes)
+{
+  return nodes.has_value() && !nodes->empty() ? utility::cpu_bearing_numa_nodes() : cpu_set();
+}
+
+/**
+ * @brief Return the @ref segment_layout_policy_type::strict_node_bound arrangement.
+ *
+ * @throw std::invalid_argument, std::runtime_error as @ref detail::plan_single_bound_arena.
+ * @throw std::system_error if NUMA memory policy discovery fails.
+ */
+[[nodiscard]] segment_layout plan_strict_node_bound(std::size_t segment_bytes,
+                                                    std::optional<cpu_set> const& nodes)
+{
+  return detail::plan_single_bound_arena(
+    segment_bytes, nodes.value_or(cpu_set()), permitted_bound_nodes(nodes));
 }
 
 // ----- Policy table -----
@@ -161,17 +182,21 @@ struct policy_entry {
   /// Name the policy goes by in logs.
   std::string_view name;
 
-  /// Function that plans the policy's arrangement for a segment of the given size.
-  segment_layout (*plan)(std::size_t segment_bytes);
+  /// Whether the policy takes a node set, as @ref takes_node_set.
+  bool takes_node_set;
+
+  /// Function that plans the policy's arrangement for a segment of the given size and node set.
+  segment_layout (*plan)(std::size_t segment_bytes, std::optional<cpu_set> const& nodes);
 };
 
 /// Builds a policy's row from its enumerator, so its name and planner cannot drift from it.
-#define GQE_POLICY_ENTRY(policy) \
-  policy_entry { segment_layout_policy_type::policy, #policy, &plan_##policy }
+#define GQE_POLICY_ENTRY(policy, takes_node_set) \
+  policy_entry { segment_layout_policy_type::policy, #policy, takes_node_set, &plan_##policy }
 
 /// Every policy, one row each. Row `i` is the policy whose value is `i`.
-constexpr std::array policies{GQE_POLICY_ENTRY(single_arena_unplaced),
-                              GQE_POLICY_ENTRY(per_node_arenas_bound_overflow)};
+constexpr std::array policies{GQE_POLICY_ENTRY(single_arena_unplaced, false),
+                              GQE_POLICY_ENTRY(per_node_arenas_bound_overflow, false),
+                              GQE_POLICY_ENTRY(strict_node_bound, true)};
 
 #undef GQE_POLICY_ENTRY
 
@@ -202,6 +227,30 @@ policy_entry const* find_policy(segment_layout_policy_type policy) noexcept
   return index < policies.size() ? &policies[index] : nullptr;
 }
 
+/**
+ * @brief Return the row for @p policy.
+ *
+ * @throw std::invalid_argument if @p policy names no policy.
+ */
+policy_entry const& checked_policy(segment_layout_policy_type policy)
+{
+  auto const* entry = find_policy(policy);
+  if (entry == nullptr) {
+    throw std::invalid_argument(std::format("Segment layout policy value {} names no policy",
+                                            static_cast<std::uint32_t>(policy)));
+  }
+  return *entry;
+}
+
+/// Throw `std::invalid_argument` if @p entry takes no node set and @p nodes has a value.
+void reject_unexpected_nodes(policy_entry const& entry, std::optional<cpu_set> const& nodes)
+{
+  if (!entry.takes_node_set && nodes.has_value()) {
+    throw std::invalid_argument(
+      std::format("Shared memory segment layout policy {} takes no set of NUMA nodes", entry.name));
+  }
+}
+
 }  // namespace
 
 segment_layout detail::plan_bound_arenas(std::size_t segment_bytes,
@@ -228,6 +277,78 @@ segment_layout detail::plan_bound_arenas(std::size_t segment_bytes,
   return layout;
 }
 
+void detail::check_bound_node_set(cpu_set const& nodes, cpu_set const& permitted_nodes)
+{
+  if (nodes.empty()) {
+    throw std::invalid_argument(
+      "Shared memory segment layout policy strict_node_bound needs a "
+      "set of NUMA nodes to bind to");
+  }
+  cpu_set rejected;
+  for (auto const node : nodes.ids()) {
+    if (!permitted_nodes.contains(node)) { rejected.add(node); }
+  }
+  if (!rejected.empty()) {
+    throw std::invalid_argument(
+      std::format("Cannot bind shared memory to NUMA nodes {}: permitted CPU-bearing nodes are {}",
+                  rejected.to_list(),
+                  permitted_nodes.empty() ? std::string{"none"} : permitted_nodes.to_list()));
+  }
+}
+
+segment_layout detail::plan_single_bound_arena(std::size_t segment_bytes,
+                                               cpu_set const& nodes,
+                                               cpu_set const& permitted_nodes)
+{
+  check_bound_node_set(nodes, permitted_nodes);
+
+  // One row serves every requesting node, because the manager uses row 0 for nodes beyond it.
+  segment_layout layout{
+    .arenas = {}, .fallback_order_by_node = {{0}}, .pages = page_kind::system_default};
+  layout.arenas.push_back(
+    arena_spec{.nodes = nodes,
+               .mode  = arena_placement::bind,
+               .bytes = equal_arena_bytes(segment_bytes, layout.pages, 1, 1).front()});
+  return layout;
+}
+
+cpu_set parse_node_list(std::string_view s)
+{
+  auto const fail = [&] {
+    return std::invalid_argument(
+      std::format("Invalid NUMA node list '{}': expected ids and ranges such as 0,2-3", s));
+  };
+  auto const parse_id = [&](std::string_view text) {
+    int id                  = -1;
+    auto const end          = text.data() + text.size();
+    auto const [ptr, error] = std::from_chars(text.data(), end, id);
+    if (text.empty() || error != std::errc{} || ptr != end || id < 0 || id >= cpu_set::max_count) {
+      throw fail();
+    }
+    return id;
+  };
+
+  if (s.empty()) { throw fail(); }
+  cpu_set nodes;
+  for (auto const part : std::views::split(s, ',')) {
+    std::string_view const item{part.begin(), part.end()};
+    auto const dash  = item.find('-');
+    auto const first = parse_id(item.substr(0, dash));
+    auto const last  = dash == std::string_view::npos ? first : parse_id(item.substr(dash + 1));
+    if (last < first) { throw fail(); }
+    for (int node = first; node <= last; ++node) {
+      nodes.add(node);
+    }
+  }
+  return nodes;
+}
+
+bool takes_node_set(segment_layout_policy_type policy) noexcept
+{
+  auto const* entry = find_policy(policy);
+  return entry != nullptr && entry->takes_node_set;
+}
+
 std::string_view to_string(segment_layout_policy_type type) noexcept
 {
   auto const* entry = find_policy(type);
@@ -251,14 +372,23 @@ segment_layout_policy_type from_string<segment_layout_policy_type>(std::string_v
     std::format("Unrecognized segment layout policy: {}. Valid policies: {}", s, valid_names));
 }
 
-segment_layout plan_segment_layout(segment_layout_policy_type policy, std::size_t segment_bytes)
+void check_node_set(segment_layout_policy_type policy, std::optional<cpu_set> const& nodes)
 {
-  auto const* entry = find_policy(policy);
-  if (entry == nullptr) {
-    throw std::invalid_argument(std::format("Segment layout policy value {} names no policy",
-                                            static_cast<std::uint32_t>(policy)));
+  auto const& entry = checked_policy(policy);
+  if (entry.takes_node_set) {
+    detail::check_bound_node_set(nodes.value_or(cpu_set()), permitted_bound_nodes(nodes));
+  } else {
+    reject_unexpected_nodes(entry, nodes);
   }
-  return entry->plan(segment_bytes);
+}
+
+segment_layout plan_segment_layout(segment_layout_policy_type policy,
+                                   std::size_t segment_bytes,
+                                   std::optional<cpu_set> const& nodes)
+{
+  auto const& entry = checked_policy(policy);
+  reject_unexpected_nodes(entry, nodes);
+  return entry.plan(segment_bytes, nodes);
 }
 
 }  // namespace gqe

@@ -58,7 +58,7 @@ namespace {
 }  // namespace
 
 project_task::project_task(std::vector<std::unique_ptr<gqe::expression>> output_expressions)
-  : stateless_transform_task(task_ordering::preserve),
+  : optional_transform_task(task_ordering::preserve),
     _output_expressions(std::move(output_expressions))
 {
   GQE_EXPECTS(!_output_expressions.empty(),

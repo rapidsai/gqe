@@ -50,11 +50,7 @@
  * # Node teardown
  *
  * Once the shared memory is unrecoverable, the node does not try to keep serving the surviving
- * tables. The node also tears down when its task managers cannot be brought back, because a node
- * manager without task managers serves nothing, and staying up would hide the failure from a
- * harness that restarts a dead server. Both causes follow the same steps, and differ in the exit
- * status and in the exception that handlers get (see @ref teardown_reason). Teardown proceeds as
- * follows.
+ * tables. Teardown proceeds as follows.
  *
  * 1. @ref teardown_state::begin records the first cause and wakes the monitor thread. From then on,
  *    @ref teardown_gate rejects every new Flight SQL call with the cause.
@@ -64,7 +60,7 @@
  *    the segment, and exits itself.
  * 3. The node manager terminates the task managers. The segment is unlinked when the context is
  *    destroyed, without traversing any storage that a poisoned lock protects.
- * 4. The process exits with the status of the first cause, see @ref teardown_state::exit_status.
+ * 4. The process exits with @ref exit_code::shared_memory_unrecoverable.
  *
  * Recreating the segment in-process instead would reach the same state with more code to get
  * right, and the data must be reloaded either way.
@@ -72,7 +68,6 @@
 
 #pragma once
 
-#include <gqe/node_manager/exit_code.hpp>
 #include <gqe/storage/shared_memory_poison.hpp>
 
 #include <grpcpp/grpcpp.h>
@@ -88,7 +83,6 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <stdexcept>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -281,48 +275,9 @@ class task_manager_client {
 // ============================================================================
 
 /**
- * @brief Why the node is tearing down.
- *
- * The reason decides the exit status (see @ref teardown_state::exit_status) and the type of the
- * exception that handlers inside the node manager get (see @ref teardown_state::throw_error). The
- * type does not cross the Flight SQL boundary: a client gets the error as `UnknownError` for every
- * reason, and tells the reasons apart only by the message.
- */
-enum class teardown_reason {
-  /// The shared memory can no longer be trusted. Reported as
-  /// @ref gqe::shared_memory_unrecoverable_error.
-  shared_memory_unrecoverable,
-  /// The task managers failed and could not be restarted. Reported as
-  /// @ref task_managers_unavailable_error.
-  task_managers_unavailable,
-};
-
-/**
- * @brief Describe why the node is tearing down, as a clause that follows "because".
- *
- * For example "the shared memory is unrecoverable". Used in the node manager's log. The function
- * switches over every enumerator without a default, so that the compiler reports a reason that is
- * added without a description.
- *
- * @param reason The reason.
- * @return A static string.
- */
-[[nodiscard]] std::string_view teardown_reason_description(teardown_reason reason) noexcept;
-
-/**
- * @brief The error that clients get when the node is shutting down because its task managers could
- * not be brought back.
- */
-class task_managers_unavailable_error : public std::runtime_error {
- public:
-  using std::runtime_error::runtime_error;
-};
-
-/**
  * @brief Whether node teardown has begun, and why.
  *
- * Teardown begins at most once, and never ends. The first reason and cause win. See the file's
- * "Node teardown" section.
+ * Teardown begins at most once, and never ends. See the file's "Node teardown" section.
  *
  * ## Thread Safety
  * All member functions may be called concurrently.
@@ -332,19 +287,11 @@ class teardown_state {
   /**
    * @brief Begin node teardown, unless it has begun already, and wake @ref wait.
    *
-   * @param reason Why the node is tearing down. Ignored if teardown has begun already.
    * @param cause Description of the error, naming the process and operation that observed it.
    * Ignored if teardown has begun already.
+   * @return The error to report to the client of the failed operation, carrying the first cause.
    */
-  void begin(teardown_reason reason, std::string cause);
-
-  /**
-   * @brief Begin node teardown as @ref begin does, then throw the error for the first cause.
-   *
-   * @throw gqe::shared_memory_unrecoverable_error or @ref task_managers_unavailable_error,
-   * according to the first reason.
-   */
-  [[noreturn]] void begin_and_throw(teardown_reason reason, std::string cause);
+  [[nodiscard]] shared_memory_unrecoverable_error begin(std::string cause);
 
   /**
    * @brief Begin node teardown if this process's poisoned flag is set.
@@ -360,39 +307,17 @@ class teardown_state {
   /** @brief Return the first cause of node teardown, or nullopt if it has not begun. */
   [[nodiscard]] std::optional<std::string> cause() const;
 
-  /** @brief Return the first reason for node teardown, or nullopt if it has not begun. */
-  [[nodiscard]] std::optional<teardown_reason> reason() const;
-
   /**
-   * @brief Return the exit status of the node manager for the first reason.
-   *
-   * @pre Teardown has begun. Not checked: the result is then @ref exit_code::failure.
+   * @brief Return the error to report to clients, or nullopt if teardown has not begun.
    */
-  [[nodiscard]] exit_code::value exit_status() const;
-
-  /**
-   * @brief Return the message of the error to report to clients, or nullopt if teardown has not
-   * begun.
-   */
-  [[nodiscard]] std::optional<std::runtime_error> error() const;
-
-  /**
-   * @brief Throw the error to report to clients for the first reason.
-   *
-   * @pre Teardown has begun. Not checked: otherwise this throws a `std::logic_error`.
-   * @throw gqe::shared_memory_unrecoverable_error or @ref task_managers_unavailable_error,
-   * according to the first reason.
-   */
-  [[noreturn]] void throw_error() const;
+  [[nodiscard]] std::optional<shared_memory_unrecoverable_error> error() const;
 
   /**
    * @brief Throw the teardown error if teardown has begun or this process's poisoned flag is set.
    *
    * Begins teardown first if the flag is set but teardown has not begun.
    *
-   * @throw gqe::shared_memory_unrecoverable_error If the node can no longer serve operations
-   * because of the shared memory, or @ref task_managers_unavailable_error if it can no longer
-   * serve because of its task managers.
+   * @throw gqe::shared_memory_unrecoverable_error If the node can no longer serve operations.
    */
   void throw_if_begun();
 
@@ -402,8 +327,7 @@ class teardown_state {
    * For a point where poisoning must take precedence over an otherwise successful result.
    *
    * @param observer Who found the flag set, prefixed to the poisoning's cause.
-   * @throw gqe::shared_memory_unrecoverable_error If the flag is set, unless teardown began earlier
-   * for another reason, in which case that reason's error.
+   * @throw gqe::shared_memory_unrecoverable_error If the flag is set.
    */
   void throw_if_poisoned(std::string_view observer);
 
@@ -428,7 +352,7 @@ class teardown_state {
   void wait(std::stop_token const& token, std::chrono::milliseconds timeout);
 
  private:
-  [[nodiscard]] static std::string make_message(teardown_reason reason, std::string const& cause);
+  [[nodiscard]] static shared_memory_unrecoverable_error make_error(std::string const& cause);
 
   mutable std::mutex _mutex;
   std::condition_variable_any _cv;
@@ -436,9 +360,7 @@ class teardown_state {
   /// Set once under @c _mutex together with @c _cause, and never cleared. Read without the mutex
   /// to fail new operations quickly.
   std::atomic<bool> _has_begun{false};
-  teardown_reason _reason =
-    teardown_reason::shared_memory_unrecoverable;  ///< Guarded by @c _mutex.
-  std::string _cause;                              ///< Guarded by @c _mutex.
+  std::string _cause;  ///< Guarded by @c _mutex.
 };
 
 template <typename Operation>

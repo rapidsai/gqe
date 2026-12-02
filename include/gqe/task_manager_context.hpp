@@ -28,6 +28,7 @@
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/helpers.hpp>
 
+#include <cuda/memory_pool>
 #include <cuda/memory_resource>
 #include <cudf/table/table.hpp>
 #include <grpc/grpc.h>
@@ -38,12 +39,10 @@
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
-#include <rmm/mr/statistics_resource_adaptor.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <semaphore>
 #include <span>
 #include <unordered_map>
@@ -114,6 +113,30 @@ struct task_manager_context {
   rmm::device_async_resource_ref get_table_memory_resource(memory_kind::type const& memory_kind);
 
   /**
+   * @brief Get the host memory resource for compute scratch.
+   *
+   * It is the host counterpart of the device memory resource, separate from the table memory
+   * resources.
+   *
+   * The resource is a stream-ordered CUDA pool of pinned host memory:
+   *
+   * - Copies between the GPU and its buffers are asynchronous.
+   * - A buffer may be freed while copies from it are still queued.
+   * - Host code must synchronize the stream after allocating and before touching a buffer.
+   * - Idle memory above `optimization_parameters::host_compute_memory_release_threshold` returns to
+   *   the OS at the next synchronization.
+   *
+   * The pool is created on the first call.
+   *
+   * # Thread Safety
+   *
+   * This method is thread-safe.
+   *
+   * @return A reference to the memory resource.
+   */
+  rmm::device_async_resource_ref get_host_compute_memory_resource();
+
+  /**
    * @brief Get the process-local mapping of the shared-memory segment.
    *
    * The segment is opened lazily and owned by the context. Objects that borrow this reference must
@@ -126,21 +149,6 @@ struct task_manager_context {
    * @return A reference to the shared-memory segment.
    */
   shared_segment& shared_memory_segment();
-
-  /**
-   * @brief Get the statistics adaptor that wraps the query memory resource.
-   *
-   * The adaptor shares its counters with `_mr`. The plan executor pushes a counter frame when a
-   * query starts and pops it when the query ends, so the frame's peak is the query's peak above
-   * the bytes allocated at its start. The pointer stays valid until the context is destroyed or the
-   * query memory resource is replaced.
-   *
-   * @return The adaptor, or null unless `track_query_memory` was set when the context was created.
-   */
-  [[nodiscard]] rmm::mr::statistics_resource_adaptor* query_memory_statistics() noexcept
-  {
-    return _query_memory_statistics ? &*_query_memory_statistics : nullptr;
-  }
 
  private:
   /**
@@ -160,20 +168,14 @@ struct task_manager_context {
     memory_kind::type const& memory_kind);
 
  protected:
-  /**
-   * @brief Install `mr` as the query memory resource and the current device resource.
-   *
-   * With `track_query_memory` set, `mr` is wrapped in an `rmm::mr::statistics_resource_adaptor`,
-   * and a copy that shares its counters is kept in `_query_memory_statistics`.
-   *
-   * @param mr The owning, type-erased query memory resource.
-   */
-  void set_query_memory_resource(cuda::mr::any_resource<cuda::mr::device_accessible> mr);
-
   optimization_parameters _optimization_parameters;
   cuda::mr::any_resource<cuda::mr::device_accessible> _mr;
-  std::optional<rmm::mr::statistics_resource_adaptor>
-    _query_memory_statistics;  ///< Shares counters with `_mr`; empty when peak tracking is off.
+
+  /** @brief Stream-ordered pool of pinned host memory for compute scratch, created lazily. */
+  std::unique_ptr<cuda::pinned_memory_pool> _host_compute_pool;
+
+  /** @brief Latch that guards the lazy creation of `_host_compute_pool`. */
+  std::unique_ptr<std::mutex> _host_compute_pool_latch = std::make_unique<std::mutex>();
 
   std::unique_ptr<shared_segment> _shared_memory_segment;
   std::unique_ptr<std::mutex> _shared_memory_segment_latch =

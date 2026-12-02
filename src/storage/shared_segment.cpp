@@ -156,20 +156,6 @@ std::runtime_error creation_failed(std::string const& name)
 // ----- Arena placement and population -----
 
 /**
- * @brief Return the ids in @p nodes as a comma-separated list, for messages.
- */
-std::string node_list(cpu_set const& nodes)
-{
-  std::string list;
-  for (int node = 0; node < cpu_set::max_count; ++node) {
-    if (!nodes.contains(node)) { continue; }
-    if (!list.empty()) { list += ","; }
-    list += std::to_string(node);
-  }
-  return list;
-}
-
-/**
  * @brief Place a page-aligned range on a set of NUMA nodes.
  *
  * The placement governs pages that have yet to be faulted in, so it must be applied before the
@@ -210,7 +196,7 @@ void apply_placement(std::span<std::byte> range, arena_placement mode, cpu_set c
     throw std::system_error(
       error,
       std::generic_category(),
-      std::format("Failed to place shared memory arena on NUMA nodes {}", node_list(nodes)));
+      std::format("Failed to place shared memory arena on NUMA nodes {}", nodes.to_list()));
   }
 }
 
@@ -650,7 +636,6 @@ shared_segment_manager::arena_manager* shared_segment_manager::arena_at(std::siz
                                           _header.arena_records()[index].offset);
 }
 
-#ifdef GQE_ENABLE_FAULT_INJECTION
 boost::interprocess::interprocess_mutex& shared_segment_manager::arena_lock_for_testing(
   std::size_t index)
 {
@@ -664,7 +649,6 @@ boost::interprocess::interprocess_mutex& shared_segment_manager::arena_lock_for_
   auto& algorithm = arena_at(index)->get_memory_algorithm();
   return *reinterpret_cast<boost::interprocess::interprocess_mutex*>(&algorithm);
 }
-#endif
 
 shared_segment_manager::arena_manager const* shared_segment_manager::arena_at(
   std::size_t index) const noexcept
@@ -960,10 +944,11 @@ shared_segment::shared_segment(create_only_t,
                                std::string const& name,
                                size_type bytes,
                                segment_layout_policy_type policy,
+                               std::optional<cpu_set> const& nodes,
                                boost::interprocess::permissions const& perm)
   : _policy(policy)
 {
-  auto const layout     = plan_segment_layout(policy, bytes);
+  auto const layout     = plan_segment_layout(policy, bytes, nodes);
   auto const page_bytes = page_kind{layout.pages}.size();
   GQE_EXPECTS(!layout.arenas.empty(), "Segment layout describes no arenas");
   check_fallback_order_by_node(layout);

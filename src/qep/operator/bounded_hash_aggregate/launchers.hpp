@@ -20,11 +20,9 @@
 #include "map_layout.hpp"
 
 #include <gqe/qep/shapes/keyed_accumulator.hpp>
-#include <gqe/types.hpp>
 
 #include <cuda/stream>
 #include <cudf/aggregation.hpp>
-#include <cudf/column/column_view.hpp>
 #include <cudf/types.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -33,7 +31,7 @@
 
 namespace gqe {
 namespace qep {
-namespace bounded_hash_aggregate::detail {
+namespace bounded_hash_aggregate_detail {
 
 /**
  * @brief Host-callable factories and kernel launchers of the bounded hash aggregate.
@@ -74,28 +72,11 @@ void launch_initialize_map(keyed_accumulator_state& map,
                            cudf::aggregation::Kind kind,
                            cuda::stream_ref stream);
 
-/**
- * @brief Aggregate one input chunk into the map.
- *
- * @tparam N Declared nullability of the value column, and of the ARGMIN/ARGMAX payload column.
- */
-template <typename Key, typename Input, typename Value, cudf::aggregation::Kind K, nullability N>
+/** @brief Aggregate one input chunk into the map. */
+template <typename Key, typename Input, typename Value, cudf::aggregation::Kind K>
 void launch_insert(keyed_accumulator_state& map,
                    insert_column_args<Key, Input> const& args,
                    cuda::stream_ref stream);
-
-/**
- * @brief Set `control->not_null_violation` if a row that the valid-row mask selects is NULL in
- *        `column`.
- *
- * `row_valid` is the chunk's BOOL8 valid-row mask data, or `nullptr` when the chunk is
- * unmasked, in which case every row is selected. The pass is stream-ordered and does not
- * synchronize the host. The caller skips it for a column without NULL values.
- */
-void launch_flag_selected_nulls(cudf::column_view column,
-                                uint8_t const* row_valid,
-                                control_block* control,
-                                cuda::stream_ref stream);
 
 /** @brief Compact the filled slots of `[begin_slot, end_slot)` into the output arrays. */
 template <typename Key, typename Value>
@@ -126,8 +107,7 @@ void launch_append_out_of_band(control_block const* control,
 // clang-format off
 
 /**
- * @brief The supported `(input, accumulator, kind)` insert combinations of one key type whose
- * result can be NULL, for the value nullability `N`.
+ * @brief The supported `(input, accumulator, kind)` insert combinations for one key type.
  *
  * The accumulator targets follow the engine's aggregate typing:
  *
@@ -135,62 +115,52 @@ void launch_append_out_of_band(control_block const* control,
  *  - SUM of FLOAT32/FLOAT64 targets the source type.
  *  - SUM of DECIMAL32/64/128 reps targets the split DECIMAL128 SUM accumulator.
  *  - PRODUCT and SUM_OF_SQUARES follow the SUM widening without the decimal arm.
+ *  - COUNT_VALID / COUNT_ALL target `int32_t` or `int64_t` and read no input values.
  *  - MIN / MAX keep the source rep: `int32_t`, `int64_t`, `float`, `double`, or the
  *    two-limb DECIMAL128 accumulator (128-bit CAS, compute capability 9.0).
  *  - ARGMIN / ARGMAX read an `int64_t`- or `double`-rep ordering column plus a raw 8-byte
  *    payload column into an `arg_pair` accumulator (128-bit CAS, compute capability 9.0).
- *
- * Every combination is instantiated for a nullable value column and for one declared NOT NULL,
- * in separate translation units.
  */
-#define GQE_BHA_INSERT_VALUE_INSTANTIATIONS(F, Key, N)                  \
-  F(Key, int8_t,   int64_t,  cudf::aggregation::SUM, N)             \
-  F(Key, int16_t,  int64_t,  cudf::aggregation::SUM, N)             \
-  F(Key, int32_t,  int64_t,  cudf::aggregation::SUM, N)             \
-  F(Key, int64_t,  int64_t,  cudf::aggregation::SUM, N)             \
-  F(Key, float,    float,    cudf::aggregation::SUM, N)             \
-  F(Key, double,   double,   cudf::aggregation::SUM, N)             \
-  F(Key, int32_t,  split_sum128, cudf::aggregation::SUM, N)         \
-  F(Key, int64_t,  split_sum128, cudf::aggregation::SUM, N)         \
-  F(Key, two_limb, split_sum128, cudf::aggregation::SUM, N)         \
-  F(Key, int32_t,  int32_t,  cudf::aggregation::MIN, N)             \
-  F(Key, int64_t,  int64_t,  cudf::aggregation::MIN, N)             \
-  F(Key, float,    float,    cudf::aggregation::MIN, N)             \
-  F(Key, double,   double,   cudf::aggregation::MIN, N)             \
-  F(Key, two_limb, two_limb, cudf::aggregation::MIN, N)             \
-  F(Key, int32_t,  int32_t,  cudf::aggregation::MAX, N)             \
-  F(Key, int64_t,  int64_t,  cudf::aggregation::MAX, N)             \
-  F(Key, float,    float,    cudf::aggregation::MAX, N)             \
-  F(Key, double,   double,   cudf::aggregation::MAX, N)             \
-  F(Key, two_limb, two_limb, cudf::aggregation::MAX, N)             \
-  F(Key, int8_t,   int64_t,  cudf::aggregation::PRODUCT, N)         \
-  F(Key, int16_t,  int64_t,  cudf::aggregation::PRODUCT, N)         \
-  F(Key, int32_t,  int64_t,  cudf::aggregation::PRODUCT, N)         \
-  F(Key, int64_t,  int64_t,  cudf::aggregation::PRODUCT, N)         \
-  F(Key, float,    float,    cudf::aggregation::PRODUCT, N)         \
-  F(Key, double,   double,   cudf::aggregation::PRODUCT, N)         \
-  F(Key, int64_t,  arg_pair<int64_t>, cudf::aggregation::ARGMIN, N) \
-  F(Key, double,   arg_pair<double>,  cudf::aggregation::ARGMIN, N) \
-  F(Key, int64_t,  arg_pair<int64_t>, cudf::aggregation::ARGMAX, N) \
-  F(Key, double,   arg_pair<double>,  cudf::aggregation::ARGMAX, N) \
-  F(Key, int8_t,   int64_t,  cudf::aggregation::SUM_OF_SQUARES, N)  \
-  F(Key, int16_t,  int64_t,  cudf::aggregation::SUM_OF_SQUARES, N)  \
-  F(Key, int32_t,  int64_t,  cudf::aggregation::SUM_OF_SQUARES, N)  \
-  F(Key, int64_t,  int64_t,  cudf::aggregation::SUM_OF_SQUARES, N)  \
-  F(Key, float,    float,    cudf::aggregation::SUM_OF_SQUARES, N)  \
-  F(Key, double,   double,   cudf::aggregation::SUM_OF_SQUARES, N)
-
-/**
- * @brief The count insert combinations of one key type.
- *
- * COUNT_VALID / COUNT_ALL target `int32_t` or `int64_t` and read no input values. A count is
- * never NULL, so the counts write no value validity and have no NOT NULL variant.
- */
-#define GQE_BHA_INSERT_COUNT_INSTANTIATIONS(F, Key)                                    \
-  F(Key, int32_t,  int32_t,  cudf::aggregation::COUNT_VALID, nullability::nullable) \
-  F(Key, int64_t,  int64_t,  cudf::aggregation::COUNT_VALID, nullability::nullable) \
-  F(Key, int32_t,  int32_t,  cudf::aggregation::COUNT_ALL, nullability::nullable)   \
-  F(Key, int64_t,  int64_t,  cudf::aggregation::COUNT_ALL, nullability::nullable)
+#define GQE_BHA_INSERT_INSTANTIATIONS(F, Key)                    \
+  F(Key, int8_t,   int64_t,  cudf::aggregation::SUM)             \
+  F(Key, int16_t,  int64_t,  cudf::aggregation::SUM)             \
+  F(Key, int32_t,  int64_t,  cudf::aggregation::SUM)             \
+  F(Key, int64_t,  int64_t,  cudf::aggregation::SUM)             \
+  F(Key, float,    float,    cudf::aggregation::SUM)             \
+  F(Key, double,   double,   cudf::aggregation::SUM)             \
+  F(Key, int32_t,  split_sum128, cudf::aggregation::SUM)         \
+  F(Key, int64_t,  split_sum128, cudf::aggregation::SUM)         \
+  F(Key, two_limb, split_sum128, cudf::aggregation::SUM)         \
+  F(Key, int32_t,  int32_t,  cudf::aggregation::COUNT_VALID)     \
+  F(Key, int64_t,  int64_t,  cudf::aggregation::COUNT_VALID)     \
+  F(Key, int32_t,  int32_t,  cudf::aggregation::COUNT_ALL)       \
+  F(Key, int64_t,  int64_t,  cudf::aggregation::COUNT_ALL)       \
+  F(Key, int32_t,  int32_t,  cudf::aggregation::MIN)             \
+  F(Key, int64_t,  int64_t,  cudf::aggregation::MIN)             \
+  F(Key, float,    float,    cudf::aggregation::MIN)             \
+  F(Key, double,   double,   cudf::aggregation::MIN)             \
+  F(Key, two_limb, two_limb, cudf::aggregation::MIN)             \
+  F(Key, int32_t,  int32_t,  cudf::aggregation::MAX)             \
+  F(Key, int64_t,  int64_t,  cudf::aggregation::MAX)             \
+  F(Key, float,    float,    cudf::aggregation::MAX)             \
+  F(Key, double,   double,   cudf::aggregation::MAX)             \
+  F(Key, two_limb, two_limb, cudf::aggregation::MAX)             \
+  F(Key, int8_t,   int64_t,  cudf::aggregation::PRODUCT)         \
+  F(Key, int16_t,  int64_t,  cudf::aggregation::PRODUCT)         \
+  F(Key, int32_t,  int64_t,  cudf::aggregation::PRODUCT)         \
+  F(Key, int64_t,  int64_t,  cudf::aggregation::PRODUCT)         \
+  F(Key, float,    float,    cudf::aggregation::PRODUCT)         \
+  F(Key, double,   double,   cudf::aggregation::PRODUCT)         \
+  F(Key, int64_t,  arg_pair<int64_t>, cudf::aggregation::ARGMIN) \
+  F(Key, double,   arg_pair<double>,  cudf::aggregation::ARGMIN) \
+  F(Key, int64_t,  arg_pair<int64_t>, cudf::aggregation::ARGMAX) \
+  F(Key, double,   arg_pair<double>,  cudf::aggregation::ARGMAX) \
+  F(Key, int8_t,   int64_t,  cudf::aggregation::SUM_OF_SQUARES)  \
+  F(Key, int16_t,  int64_t,  cudf::aggregation::SUM_OF_SQUARES)  \
+  F(Key, int32_t,  int64_t,  cudf::aggregation::SUM_OF_SQUARES)  \
+  F(Key, int64_t,  int64_t,  cudf::aggregation::SUM_OF_SQUARES)  \
+  F(Key, float,    float,    cudf::aggregation::SUM_OF_SQUARES)  \
+  F(Key, double,   double,   cudf::aggregation::SUM_OF_SQUARES)
 
 /** @brief The supported accumulator types of the storage/scan/append paths for one key type. */
 #define GQE_BHA_SCAN_INSTANTIATIONS(F, Key) \
@@ -205,8 +175,8 @@ void launch_append_out_of_band(control_block const* control,
 
 // clang-format on
 
-#define GQE_BHA_EXTERN_INSERT(Key, Input, Value, Kind, Nullability)         \
-  extern template void launch_insert<Key, Input, Value, Kind, Nullability>( \
+#define GQE_BHA_EXTERN_INSERT(Key, Input, Value, Kind)         \
+  extern template void launch_insert<Key, Input, Value, Kind>( \
     keyed_accumulator_state&, insert_column_args<Key, Input> const&, cuda::stream_ref);
 
 #define GQE_BHA_EXTERN_SCAN(Key, Value)                                                    \
@@ -234,18 +204,14 @@ void launch_append_out_of_band(control_block const* control,
                                                              uint8_t*,                     \
                                                              cuda::stream_ref);
 
-GQE_BHA_INSERT_VALUE_INSTANTIATIONS(GQE_BHA_EXTERN_INSERT, int32_t, nullability::nullable)
-GQE_BHA_INSERT_VALUE_INSTANTIATIONS(GQE_BHA_EXTERN_INSERT, int32_t, nullability::not_null)
-GQE_BHA_INSERT_COUNT_INSTANTIATIONS(GQE_BHA_EXTERN_INSERT, int32_t)
-GQE_BHA_INSERT_VALUE_INSTANTIATIONS(GQE_BHA_EXTERN_INSERT, int64_t, nullability::nullable)
-GQE_BHA_INSERT_VALUE_INSTANTIATIONS(GQE_BHA_EXTERN_INSERT, int64_t, nullability::not_null)
-GQE_BHA_INSERT_COUNT_INSTANTIATIONS(GQE_BHA_EXTERN_INSERT, int64_t)
+GQE_BHA_INSERT_INSTANTIATIONS(GQE_BHA_EXTERN_INSERT, int32_t)
+GQE_BHA_INSERT_INSTANTIATIONS(GQE_BHA_EXTERN_INSERT, int64_t)
 GQE_BHA_SCAN_INSTANTIATIONS(GQE_BHA_EXTERN_SCAN, int32_t)
 GQE_BHA_SCAN_INSTANTIATIONS(GQE_BHA_EXTERN_SCAN, int64_t)
 
 #undef GQE_BHA_EXTERN_INSERT
 #undef GQE_BHA_EXTERN_SCAN
 
-}  // namespace bounded_hash_aggregate::detail
+}  // namespace bounded_hash_aggregate_detail
 }  // namespace qep
 }  // namespace gqe

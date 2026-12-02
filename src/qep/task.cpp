@@ -25,10 +25,10 @@ namespace gqe {
 namespace qep {
 
 // -----------------------------------------------------------------------------
-// stateless_transform_task
+// optional_transform_task
 // -----------------------------------------------------------------------------
 
-void stateless_transform_task::accept(qep_visitor& visitor) const { visitor.visit(*this); }
+void optional_transform_task::accept(qep_visitor& visitor) const { visitor.visit(*this); }
 
 // -----------------------------------------------------------------------------
 // fold_task

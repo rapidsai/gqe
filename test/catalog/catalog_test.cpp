@@ -26,6 +26,7 @@
 
 #include <gtest/gtest.h>
 
+#include <cuda/memory_pool>
 #include <cudf/column/column.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -44,6 +45,13 @@
 #include <utility>
 #include <variant>
 #include <vector>
+
+namespace {
+
+/** @brief Host compute memory for these tests: CCCL's pinned pool, which frees in stream order. */
+rmm::device_async_resource_ref test_host_compute_mr() { return cuda::pinned_default_memory_pool(); }
+
+}  // namespace
 
 namespace gqe {
 namespace {
@@ -112,13 +120,14 @@ class CatalogTest : public test::BaseFixture {
         .use_cpu_compression = params.use_cpu_compression,
         .compression_level   = params.compression_level,
         .decompress_backend  = params.decompression_backend};
-      columns.push_back(
-        std::make_unique<storage::compressed_sliced_column>(std::move(column),
-                                                            params.zone_map_partition_size,
-                                                            memory_kind::pinned{},
-                                                            config,
-                                                            stream,
-                                                            mr));
+      columns.push_back(std::make_unique<storage::compressed_sliced_column>(
+        std::move(column),
+        params.zone_map_partition_size,
+        config,
+        stream,
+        mr,
+        rmm::mr::get_current_device_resource_ref(),
+        test_host_compute_mr()));
     } else {
       columns.push_back(std::make_unique<storage::contiguous_column>(std::move(column)));
     }

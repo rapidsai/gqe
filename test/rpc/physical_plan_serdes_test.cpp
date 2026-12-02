@@ -323,8 +323,7 @@ TEST(PhysicalPlanSerdesTest, Aggregate_RoundTripUseLikeShiftAnd_True)
 
 TEST(PhysicalPlanSerdesTest, BoundedHashAggregate_RoundTripDefaultLoadFactor)
 {
-  auto original =
-    make_bounded_hash_aggregate({0}, {{cudf::aggregation::SUM, 1, gqe::nullability::nullable}}, 42);
+  auto original = make_bounded_hash_aggregate({0}, {{cudf::aggregation::SUM, 1}}, 42);
   auto restored = deserialize_physical_plan(serialize_plan(original));
   auto* a       = dynamic_cast<physical::bounded_hash_aggregate_relation*>(restored.root().get());
   ASSERT_NE(a, nullptr);
@@ -338,28 +337,12 @@ TEST(PhysicalPlanSerdesTest, BoundedHashAggregate_RoundTripDefaultLoadFactor)
 
 TEST(PhysicalPlanSerdesTest, BoundedHashAggregate_RoundTripExplicitLoadFactor)
 {
-  auto original = make_bounded_hash_aggregate(
-    {0}, {{cudf::aggregation::SUM, 1, gqe::nullability::nullable}}, 42, 0.7);
+  auto original = make_bounded_hash_aggregate({0}, {{cudf::aggregation::SUM, 1}}, 42, 0.7);
   auto restored = deserialize_physical_plan(serialize_plan(original));
   auto* a       = dynamic_cast<physical::bounded_hash_aggregate_relation*>(restored.root().get());
   ASSERT_NE(a, nullptr);
   ASSERT_TRUE(a->desired_load_factor().has_value());
   EXPECT_DOUBLE_EQ(*a->desired_load_factor(), 0.7);
-}
-
-TEST(PhysicalPlanSerdesTest, BoundedHashAggregate_RoundTripValueNotNull)
-{
-  auto original =
-    make_bounded_hash_aggregate({0},
-                                {{cudf::aggregation::SUM, 1, nullability::not_null},
-                                 {cudf::aggregation::MIN, 2, gqe::nullability::nullable}},
-                                42);
-  auto restored = deserialize_physical_plan(serialize_plan(original));
-  auto* a       = dynamic_cast<physical::bounded_hash_aggregate_relation*>(restored.root().get());
-  ASSERT_NE(a, nullptr);
-  ASSERT_EQ(a->values().size(), 2);
-  EXPECT_EQ(a->values()[0].value_nullability, nullability::not_null);
-  EXPECT_EQ(a->values()[1].value_nullability, nullability::nullable);
 }
 
 /**
@@ -369,12 +352,10 @@ TEST(PhysicalPlanSerdesTest, BoundedHashAggregate_RoundTripValueNotNull)
  */
 TEST(PhysicalPlanSerdesTest, BoundedHashAggregate_RoundTripMultiKeyMultiValue)
 {
-  auto original =
-    make_bounded_hash_aggregate({0, 1},
-                                {{cudf::aggregation::SUM, 2, gqe::nullability::nullable},
-                                 {cudf::aggregation::MIN, 3, gqe::nullability::nullable},
-                                 {cudf::aggregation::COUNT_ALL, {}, gqe::nullability::nullable}},
-                                42);
+  auto original = make_bounded_hash_aggregate(
+    {0, 1},
+    {{cudf::aggregation::SUM, 2}, {cudf::aggregation::MIN, 3}, {cudf::aggregation::COUNT_ALL, {}}},
+    42);
   auto restored = deserialize_physical_plan(serialize_plan(original));
   auto* a       = dynamic_cast<physical::bounded_hash_aggregate_relation*>(restored.root().get());
   ASSERT_NE(a, nullptr);

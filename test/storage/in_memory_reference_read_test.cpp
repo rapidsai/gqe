@@ -103,6 +103,8 @@ class fake_in_memory_table final : public gqe::storage::in_memory_table_interfac
                                    std::string const&,
                                    gqe::optimization_parameters const&,
                                    rmm::device_async_resource_ref,
+                                   rmm::device_async_resource_ref,
+                                   rmm::device_async_resource_ref,
                                    cuda::stream_ref,
                                    gqe::table_statistics_manager*) override
   {

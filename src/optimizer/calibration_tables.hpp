@@ -23,17 +23,16 @@
  * @file
  * @brief The calibration profiles behind `calibration_profiles()`, one generated source per GPU.
  *
- * Points are keyed by the nvCOMP type that `get_optimal_nvcomp_data_type()` picks for a buffer, not
- * by its SQL type:
- *
- * - DECIMAL64 and DECIMAL128: LONGLONG
- * - FLOAT64 and string characters: CHAR
- * - string offsets: INT, or LONGLONG once cuDF widens them
+ * Points are keyed by the nvCOMP type `get_optimal_nvcomp_data_type()` picks for a buffer, not by
+ * its SQL type: DECIMAL64 and DECIMAL128 are LONGLONG, FLOAT64 and string characters are CHAR, and
+ * string offsets are INT, or LONGLONG once cuDF widens them.
  */
 namespace gqe::optimizer::calibration_tables {
 
 [[nodiscard]] calibration_profile const& gb200_profile();
+[[nodiscard]] calibration_profile const& gb200_devkit_profile();
 [[nodiscard]] calibration_profile const& gb300_profile();
 [[nodiscard]] calibration_profile const& b200_profile();
+[[nodiscard]] calibration_profile const& rtx6000_profile();
 
 }  // namespace gqe::optimizer::calibration_tables

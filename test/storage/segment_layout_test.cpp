@@ -24,6 +24,7 @@
 
 #include <array>
 #include <cstddef>
+#include <optional>
 #include <stdexcept>
 #include <tuple>
 #include <vector>
@@ -38,7 +39,9 @@ constexpr auto policy = gqe::segment_layout_policy_type::single_arena_unplaced;
 
 TEST(SegmentLayoutTest, PolicyNameRoundTrip)
 {
-  for (auto candidate : {policy, gqe::segment_layout_policy_type::per_node_arenas_bound_overflow}) {
+  for (auto candidate : {policy,
+                         gqe::segment_layout_policy_type::per_node_arenas_bound_overflow,
+                         gqe::segment_layout_policy_type::strict_node_bound}) {
     EXPECT_EQ(gqe::from_string<gqe::segment_layout_policy_type>(gqe::to_string(candidate)),
               candidate);
   }
@@ -62,6 +65,83 @@ TEST(SegmentLayoutTest, RejectsUnusableSizes)
   EXPECT_THROW(std::ignore = gqe::plan_segment_layout(gqe::segment_layout_policy_type::num_policies,
                                                       segment_bytes),
                std::invalid_argument);
+}
+
+TEST(SegmentLayoutTest, OnlyTheBoundSingleArenaPolicyTakesANodeSet)
+{
+  EXPECT_FALSE(gqe::takes_node_set(policy));
+  EXPECT_FALSE(
+    gqe::takes_node_set(gqe::segment_layout_policy_type::per_node_arenas_bound_overflow));
+  EXPECT_TRUE(gqe::takes_node_set(gqe::segment_layout_policy_type::strict_node_bound));
+  EXPECT_FALSE(gqe::takes_node_set(gqe::segment_layout_policy_type::num_policies));
+
+  constexpr auto bound = gqe::segment_layout_policy_type::strict_node_bound;
+  EXPECT_NO_THROW(gqe::check_node_set(policy, std::nullopt));
+  EXPECT_THROW(gqe::check_node_set(policy, gqe::cpu_set(0)), std::invalid_argument);
+  // A node set that is present is rejected for such a policy even when it is empty.
+  EXPECT_THROW(gqe::check_node_set(policy, gqe::cpu_set()), std::invalid_argument);
+  EXPECT_THROW(gqe::check_node_set(bound, std::nullopt), std::invalid_argument);
+  EXPECT_THROW(gqe::check_node_set(bound, gqe::cpu_set()), std::invalid_argument);
+  EXPECT_THROW(gqe::check_node_set(gqe::segment_layout_policy_type::num_policies, std::nullopt),
+               std::invalid_argument);
+
+  EXPECT_THROW(std::ignore = gqe::plan_segment_layout(policy, segment_bytes, gqe::cpu_set(0)),
+               std::invalid_argument);
+  EXPECT_THROW(std::ignore = gqe::plan_segment_layout(
+                 gqe::segment_layout_policy_type::per_node_arenas_bound_overflow,
+                 segment_bytes,
+                 gqe::cpu_set(0)),
+               std::invalid_argument);
+  EXPECT_THROW(std::ignore = gqe::plan_segment_layout(
+                 gqe::segment_layout_policy_type::strict_node_bound, segment_bytes),
+               std::invalid_argument);
+}
+
+TEST(SegmentLayoutTest, StrictNodeBoundBindsEveryChosenNodeWithoutFallback)
+{
+  gqe::cpu_set permitted;
+  permitted.add(0).add(2).add(5);
+  gqe::cpu_set chosen;
+  chosen.add(2).add(5);
+  auto const layout = gqe::detail::plan_single_bound_arena(segment_bytes, chosen, permitted);
+  ASSERT_EQ(layout.arenas.size(), 1);
+  EXPECT_EQ(layout.arenas[0].mode, gqe::arena_placement::bind);
+  EXPECT_EQ(layout.arenas[0].nodes, chosen);
+  EXPECT_EQ(layout.fallback_order_by_node, (std::vector<std::vector<int>>{{0}}));
+  auto const page = gqe::page_kind{layout.pages}.size();
+  EXPECT_EQ(layout.arenas[0].bytes,
+            segment_bytes - gqe::shared_segment_manager::header_bytes(page, 1, 1));
+}
+
+TEST(SegmentLayoutTest, StrictNodeBoundRejectsMissingOrUnpermittedNodes)
+{
+  gqe::cpu_set permitted;
+  permitted.add(0).add(2);
+  gqe::cpu_set unpermitted;
+  unpermitted.add(0).add(1);
+  EXPECT_THROW(
+    std::ignore = gqe::detail::plan_single_bound_arena(segment_bytes, gqe::cpu_set(), permitted),
+    std::invalid_argument);
+  EXPECT_THROW(
+    std::ignore = gqe::detail::plan_single_bound_arena(segment_bytes, unpermitted, permitted),
+    std::invalid_argument);
+  auto const page   = gqe::page_kind{gqe::page_kind::system_default}.size();
+  auto const header = gqe::shared_segment_manager::header_bytes(page, 1, 1);
+  EXPECT_THROW(
+    std::ignore = gqe::detail::plan_single_bound_arena(header, gqe::cpu_set(0), permitted),
+    std::runtime_error);
+}
+
+TEST(SegmentLayoutTest, ParsesNodeLists)
+{
+  EXPECT_EQ(gqe::parse_node_list("1"), gqe::cpu_set(1));
+  gqe::cpu_set expected;
+  expected.add(0).add(2).add(3).add(4).add(7);
+  EXPECT_EQ(gqe::parse_node_list("0,2-4,7"), expected);
+  EXPECT_EQ(gqe::parse_node_list("7,0,3-4,2"), expected);
+  for (auto const* bad : {"", ",", "0,", "a", "1-", "-1", "3-1", "0-1-2", "1 ", "99999"}) {
+    EXPECT_THROW(std::ignore = gqe::parse_node_list(bad), std::invalid_argument) << bad;
+  }
 }
 
 TEST(SegmentLayoutTest, SparseNodesUseNodeIdsAndNearestFirstOrder)

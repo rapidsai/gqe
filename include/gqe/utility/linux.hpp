@@ -79,6 +79,29 @@ void get_thread_affinity(cpu_set& affinity);
 [[nodiscard]] cpu_set cpu_bearing_numa_nodes();
 
 /**
+ * @brief Return the memory, in bytes, of the NUMA nodes in @p nodes.
+ *
+ * @param[in] nodes NUMA nodes to sum over.
+ * @param[in] free_only Whether to count only the memory that is free now, not the total.
+ * @throw std::runtime_error if the size of a node cannot be read.
+ */
+[[nodiscard]] std::size_t numa_node_memory(cpu_set const& nodes, bool free_only);
+
+/**
+ * @brief Check that the NUMA nodes in @p nodes have @p bytes of free memory.
+ *
+ * Populating memory that is strictly bound to nodes that cannot hold it does not fail cleanly. The
+ * kernel reclaims memory, swaps pages out of the nodes, or invokes the out-of-memory killer. This
+ * check reads the free memory once, so it cannot exclude a later shortage.
+ *
+ * @param[in] bytes Size of the memory to bind to @p nodes.
+ * @param[in] nodes NUMA nodes the memory is bound to.
+ * @throw std::runtime_error if the free memory of @p nodes is smaller than @p bytes or cannot be
+ * read.
+ */
+void check_numa_nodes_hold(std::size_t bytes, cpu_set const& nodes);
+
+/**
  * @brief Return the Linux meminfo map.
  *
  * @throw std::logic_error if the meminfo file cannot be parsed.

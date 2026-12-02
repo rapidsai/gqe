@@ -24,7 +24,11 @@
 
 #include <cudf/utilities/pinned_memory.hpp>
 
+#include <cmath>
+#include <limits>
+#include <optional>
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace {
@@ -97,65 +101,94 @@ void validate_configuration(gqe::compression::configuration const& config)
     config.compression_level);
 }
 
-std::vector<rmm::device_buffer> compact_compressed_buffers(
-  std::vector<rmm::device_buffer>& compressed_data_buffers,
-  const std::vector<cudf::size_type>& compressed_sizes,
-  const size_t num_buffers,
-  cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+// The result of compressing the input with one format.
+struct compressed_candidate {
+  gqe::compression_format format{gqe::compression_format::none};
+  double ratio{0.0};
+  size_t compressed_size{0};
+  std::vector<cudf::size_type> compressed_sizes;
+  std::vector<rmm::device_buffer> buffers;
+};
+
+// The ratio-threshold policy, used whenever automatic selection is off. It keeps the primary format
+// when its compression ratio clears the configured threshold, unless the secondary format clears
+// its own threshold and beats the primary by the configured multiplier. Returns
+// compression_format::none when neither qualifies.
+gqe::compression_format best_compression_by_ratio(gqe::compression::configuration const& config,
+                                                  const double primary_compression_ratio,
+                                                  const double secondary_compression_ratio)
 {
-  std::vector<rmm::device_buffer> new_compressed_data_buffers;
-  new_compressed_data_buffers.reserve(num_buffers);
-  for (size_t ix = 0; ix < num_buffers; ix++) {
-    new_compressed_data_buffers.emplace_back(compressed_sizes[ix], stream, mr);
-  }
-
-  std::vector<void*> new_compressed_data_buffers_ptrs(num_buffers);
-  std::vector<void*> compressed_data_buffers_ptrs(num_buffers);
-  std::vector<size_t> compressed_sizes_vec(num_buffers);
-  for (size_t ix = 0; ix < num_buffers; ix++) {
-    new_compressed_data_buffers_ptrs[ix] = new_compressed_data_buffers[ix].data();
-    compressed_data_buffers_ptrs[ix]     = compressed_data_buffers[ix].data();
-    compressed_sizes_vec[ix]             = static_cast<size_t>(compressed_sizes[ix]);
-  }
-
-  gqe::utility::do_batched_memcpy((void**)new_compressed_data_buffers_ptrs.data(),
-                                  (void**)compressed_data_buffers_ptrs.data(),
-                                  compressed_sizes_vec.data(),
-                                  num_buffers,
-                                  stream.get());
-
-  stream.sync();
-  return new_compressed_data_buffers;
-}
-
-gqe::compression_format determine_best_compression(gqe::compression::configuration const& config,
-                                                   const double primary_compression_ratio,
-                                                   const double secondary_compression_ratio)
-{
-  // Decide on the best compression algorithm
-  bool primary_compression_passes_threshold =
+  bool const primary_passes_threshold =
     primary_compression_ratio > config.compression_ratio_threshold;
-  bool secondary_compression_passes_threshold =
+  bool const secondary_passes_threshold =
     secondary_compression_ratio > config.secondary_compression_ratio_threshold;
-  bool secondary_compression_better =
+  bool const secondary_better =
     secondary_compression_ratio >
     (primary_compression_ratio * config.secondary_compression_multiplier_threshold);
-  bool prefer_secondary = secondary_compression_passes_threshold &&
-                          (secondary_compression_better || !primary_compression_passes_threshold);
-  if (primary_compression_passes_threshold && !prefer_secondary) {
-    return config.primary_compression_format;
-  } else if (prefer_secondary) {
-    return config.secondary_compression_format;
-  } else {
-    return gqe::compression_format::none;
+  bool const prefer_secondary =
+    secondary_passes_threshold && (secondary_better || !primary_passes_threshold);
+  if (primary_passes_threshold && !prefer_secondary) { return config.primary_compression_format; }
+  if (prefer_secondary) { return config.secondary_compression_format; }
+  return gqe::compression_format::none;
+}
+
+// Compress with every format of @p formats in @p selected and keep the one whose `time_s` is
+// lowest, or nothing if every time is infinite. Only the best result is held, because nvCOMP sizes
+// every output for the worst-case expansion. Ties go to the higher ratio. @p compress is
+// `compressed_candidate(gqe::compression_format)` and @p time_s is
+// `double(compressed_candidate const&)`.
+template <std::size_t N>
+std::optional<compressed_candidate> fastest_candidate(
+  std::array<gqe::compression_format, N> const& formats,
+  std::bitset<N> const& selected,
+  auto&& compress,
+  auto&& time_s)
+{
+  std::optional<compressed_candidate> best;
+  double best_time_s = std::numeric_limits<double>::infinity();
+  for (size_t format_idx = 0; format_idx < formats.size(); ++format_idx) {
+    if (!selected.test(format_idx)) { continue; }
+    auto candidate           = compress(formats[format_idx]);
+    double const candidate_s = time_s(candidate);
+    bool const ties_and_shrinks =
+      best && candidate_s == best_time_s && candidate.ratio > best->ratio;
+    if (candidate_s < best_time_s || ties_and_shrinks) {
+      best        = std::move(candidate);
+      best_time_s = candidate_s;
+    }
   }
+  return best;
 }
 
 }  // namespace
 
 namespace gqe {
 namespace compression {
+
+gqe::decompression_backend effective_decompression_backend(
+  configuration const& config,
+  gqe::decompression_backend decompression_backend,
+  gqe::compression_format format)
+{
+  return select_decompression_backend(
+    config,
+    decompression_backend,
+    gqe::decompression_engine_decodes(rmm::get_current_cuda_device(), format));
+}
+
+bool is_selection_pass(configuration const& config)
+{
+  return config.sm_candidates.any() || config.de_candidates.any();
+}
+
+bool stages_in_host_memory(configuration const& config, bool try_secondary_compression)
+{
+  if (!config.use_cpu_compression || is_selection_pass(config)) { return false; }
+  bool const tries_secondary = try_secondary_compression &&
+                               config.secondary_compression_format != gqe::compression_format::none;
+  return is_algorithm_cpu_supported(config.primary_compression_format) &&
+         (!tries_secondary || is_algorithm_cpu_supported(config.secondary_compression_format));
+}
 
 void decompress_batch(configuration const& config,
                       nvcompType_t data_type,
@@ -164,6 +197,7 @@ void decompress_batch(configuration const& config,
                       const uint8_t* const* host_compressed,
                       const size_t batch_count,
                       gqe::compression_format compression_format,
+                      gqe::decompression_backend decompression_backend,
                       cuda::stream_ref stream,
                       rmm::device_async_resource_ref mr)
 {
@@ -171,7 +205,7 @@ void decompress_batch(configuration const& config,
 
   constexpr const size_t* compression_sizes = nullptr;
   auto decompression_manager                = storage::nvcomp_manager_adapter::create_manager(
-    config, compression_format, data_type, stream, mr);
+    config, compression_format, decompression_backend, data_type, stream, mr);
   auto cudf_pinned_resource = cudf::get_pinned_memory_resource();
   rmm::device_buffer device_decompressed_buffer(
     sizeof(uint8_t*) * batch_count, stream, cudf_pinned_resource);
@@ -233,8 +267,7 @@ std::vector<rmm::device_buffer> compress_batch(
   gqe::compression_format& selected_format,
   size_t& compressed_size,
   size_t& uncompressed_size,
-  size_t& primary_compressed_size,
-  size_t& secondary_compressed_size,
+  std::vector<compression_candidate_statistics>& candidates,
   std::vector<cudf::size_type>& compressed_sizes,
   memory_kind::type memory_kind,
   bool try_secondary_compression,
@@ -262,92 +295,86 @@ std::vector<rmm::device_buffer> compress_batch(
   uint8_t** decompressed_ptrs = pinned_ptr_alloc;
   uint8_t** compressed_ptrs   = decompressed_ptrs + num_buffers;
 
-  // The decompressed ptrs are the same for all compression algorithms
-  for (size_t ix = 0; ix < num_buffers; ix++) {
-    auto& uncompressed    = device_uncompressed[ix];
-    decompressed_ptrs[ix] = reinterpret_cast<uint8_t*>(uncompressed.data());
-  }
-
-  double primary_compression_ratio = 0.0;
-  std::vector<cudf::size_type> primary_compressed_sizes;
-  std::vector<rmm::device_buffer> primary_compressed_data_buffers;
-
-  {
-    // Check if CPU compression is requested and supported for primary compression format
+  // Compress the same uncompressed buffers with one format, record it and report what it achieved.
+  auto compress_candidate = [&](gqe::compression_format format) {
+    // A CPU compression of device buffers repoints these at host copies that it frees, so every
+    // format starts from the device buffers.
+    for (size_t buffer_idx = 0; buffer_idx < num_buffers; buffer_idx++) {
+      decompressed_ptrs[buffer_idx] =
+        reinterpret_cast<uint8_t*>(device_uncompressed[buffer_idx].data());
+    }
+    compressed_candidate candidate{.format = format};
     const bool use_cpu_compression =
-      config.use_cpu_compression && is_algorithm_cpu_supported(config.primary_compression_format);
-    auto compression_impl = use_cpu_compression
-                              ? dispatch_compression_adapter<storage::nvcomp_cpu_manager_adapter>
-                              : dispatch_compression_adapter<storage::nvcomp_manager_adapter>;
-    utility::nvtx_scoped_range compress_primary_range("compress_primary");
-    primary_compressed_data_buffers = compression_impl(config,
-                                                       device_uncompressed,
-                                                       total_uncompressed_size,
-                                                       decompressed_ptrs,
-                                                       config.primary_compression_format,
-                                                       data_type,
-                                                       num_buffers,
-                                                       memory_kind,
-                                                       compressed_ptrs,
-                                                       primary_compression_ratio,
-                                                       primary_compressed_size,
-                                                       primary_compressed_sizes,
-                                                       stream,
-                                                       mr);
+      config.use_cpu_compression && is_algorithm_cpu_supported(format);
+    auto compression_impl        = use_cpu_compression
+                                     ? dispatch_compression_adapter<storage::nvcomp_cpu_manager_adapter>
+                                     : dispatch_compression_adapter<storage::nvcomp_manager_adapter>;
+    std::string const range_name = std::string("compress_").append(gqe::to_string(format));
+    utility::nvtx_scoped_range compress_range(range_name.c_str());
+    candidate.buffers = compression_impl(config,
+                                         device_uncompressed,
+                                         total_uncompressed_size,
+                                         decompressed_ptrs,
+                                         format,
+                                         data_type,
+                                         num_buffers,
+                                         memory_kind,
+                                         compressed_ptrs,
+                                         candidate.ratio,
+                                         candidate.compressed_size,
+                                         candidate.compressed_sizes,
+                                         stream,
+                                         mr);
+    candidates.push_back(
+      {.format = format, .compressed_size = static_cast<int64_t>(candidate.compressed_size)});
+    return candidate;
+  };
+
+  std::optional<compressed_candidate> winner;
+  if (is_selection_pass(config)) {
+    // A pass of automatic selection keeps its fastest candidate; select_format compares it with
+    // the other pass and with the uncompressed copy.
+    auto const& cost        = config.auto_selection.value();
+    auto const keep_fastest = [&](auto const& formats, auto const& selected, auto&& time_s) {
+      return fastest_candidate(
+        formats, selected, compress_candidate, [&](compressed_candidate const& candidate) {
+          return time_s(
+            cost, data_type, candidate.format, candidate.compressed_size, total_uncompressed_size);
+        });
+    };
+    winner =
+      config.sm_candidates.any()
+        ? keep_fastest(
+            gqe::optimizer::automatic_sm_formats, config.sm_candidates, gqe::optimizer::sm_time_s)
+        : keep_fastest(
+            gqe::optimizer::automatic_de_formats, config.de_candidates, gqe::optimizer::de_time_s);
+  } else {
+    auto primary = compress_candidate(config.primary_compression_format);
+    std::optional<compressed_candidate> secondary;
+    try_secondary_compression = try_secondary_compression && (config.secondary_compression_format !=
+                                                              gqe::compression_format::none);
+    if (try_secondary_compression) {
+      secondary = compress_candidate(config.secondary_compression_format);
+    }
+
+    gqe::compression_format const best_format =
+      best_compression_by_ratio(config, primary.ratio, secondary ? secondary->ratio : 0.0);
+    if (best_format != gqe::compression_format::none) {
+      winner = best_format == primary.format ? std::move(primary) : std::move(secondary.value());
+    }
   }
 
-  double secondary_compression_ratio = 0.0;
-  std::vector<cudf::size_type> secondary_compressed_sizes;
-  std::vector<rmm::device_buffer> secondary_compressed_data_buffers;
-
-  try_secondary_compression = try_secondary_compression && (config.secondary_compression_format !=
-                                                            gqe::compression_format::none);
-  if (try_secondary_compression) {
-    // Check if CPU compression is requested and supported for secondary compression format
-    const bool use_cpu_compression =
-      config.use_cpu_compression && is_algorithm_cpu_supported(config.secondary_compression_format);
-    auto compression_impl = use_cpu_compression
-                              ? dispatch_compression_adapter<storage::nvcomp_cpu_manager_adapter>
-                              : dispatch_compression_adapter<storage::nvcomp_manager_adapter>;
-    utility::nvtx_scoped_range compress_secondary_range("compress_secondary");
-    secondary_compressed_data_buffers = compression_impl(config,
-                                                         device_uncompressed,
-                                                         total_uncompressed_size,
-                                                         decompressed_ptrs,
-                                                         config.secondary_compression_format,
-                                                         data_type,
-                                                         num_buffers,
-                                                         memory_kind,
-                                                         compressed_ptrs,
-                                                         secondary_compression_ratio,
-                                                         secondary_compressed_size,
-                                                         secondary_compressed_sizes,
-                                                         stream,
-                                                         mr);
-  }
-
-  selected_format =
-    determine_best_compression(config, primary_compression_ratio, secondary_compression_ratio);
-
-  // Finish the setup of the compressed data buffers
+  selected_format = winner ? winner->format : gqe::compression_format::none;
   std::vector<rmm::device_buffer> compressed_data_buffers;
-  if (selected_format == config.primary_compression_format) {
-    compressed_data_buffers = std::move(primary_compressed_data_buffers);
-    compressed_sizes        = std::move(primary_compressed_sizes);
-    compressed_size         = primary_compressed_size;
-    secondary_compressed_data_buffers.clear();
-  } else if (selected_format == config.secondary_compression_format) {
-    compressed_data_buffers = std::move(secondary_compressed_data_buffers);
-    compressed_sizes        = std::move(secondary_compressed_sizes);
-    compressed_size         = secondary_compressed_size;
-    primary_compressed_data_buffers.clear();
-  } else if (selected_format != gqe::compression_format::none) {
-    throw std::logic_error("Selected compression format does not match configured formats");
+  if (winner) {
+    compressed_data_buffers = std::move(winner->buffers);
+    compressed_sizes        = std::move(winner->compressed_sizes);
+    compressed_size         = winner->compressed_size;
   }
 
-  const bool is_compressed = selected_format != gqe::compression_format::none;
-  const bool is_secondary_compressed =
-    is_compressed && (selected_format == config.secondary_compression_format);
+  const bool is_compressed           = selected_format != gqe::compression_format::none;
+  const bool is_secondary_compressed = is_compressed && !is_selection_pass(config) &&
+                                       (selected_format == config.secondary_compression_format);
   const char* success_msg = is_compressed ? "successful" : "unsuccessful";
   GQE_LOG_DEBUG(
     "Compression {} using compression algorithm {}: "
@@ -358,8 +385,6 @@ std::vector<rmm::device_buffer> compress_batch(
     "compression ratio threshold={}, "
     "secondary compression ratio threshold={}, "
     "secondary compression multiplier threshold={}, "
-    "primary compression ratio={}, "
-    "secondary compression ratio={}, "
     "data type={}",
     success_msg,
     gqe::to_string(selected_format),
@@ -370,13 +395,14 @@ std::vector<rmm::device_buffer> compress_batch(
     config.compression_ratio_threshold,
     config.secondary_compression_ratio_threshold,
     config.secondary_compression_multiplier_threshold,
-    primary_compression_ratio,
-    secondary_compression_ratio,
     static_cast<int>(data_type));
 
   if (is_compressed) {
-    compressed_data_buffers = compact_compressed_buffers(
-      compressed_data_buffers, compressed_sizes, num_buffers, stream, mr);
+    // Shrinking a buffer only updates its size, without allocating or copying. The worst-case
+    // capacity is released when the buffer is freed.
+    for (size_t ix = 0; ix < num_buffers; ix++) {
+      compressed_data_buffers[ix].resize(static_cast<size_t>(compressed_sizes[ix]), stream);
+    }
   } else {
     utility::nvtx_scoped_range compress_failed_range("compress_failed");
     compressed_data_buffers = std::move(device_uncompressed);
@@ -453,6 +479,7 @@ void decompression_batch::execute(cuda::stream_ref stream) const
                                        host_buffers.data(),
                                        request.partition_indexes.size(),
                                        request.host_source_buffer.compression_format(),
+                                       request.host_source_buffer.decompression_backend(),
                                        stream,
                                        rmm::mr::get_current_device_resource_ref());
   }

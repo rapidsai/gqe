@@ -19,7 +19,6 @@
 
 #include <gqe/qep/task.hpp>
 #include <gqe/qep/traits/static_iterate_split_trait.hpp>
-#include <gqe/types.hpp>
 
 #include <cudf/aggregation.hpp>
 #include <cudf/types.hpp>
@@ -34,16 +33,11 @@ namespace gqe {
 namespace qep {
 
 /**
- * @brief One aggregation of the bounded hash aggregate: the kind, its input columns, and their
- * declared nullability.
+ * @brief One aggregation of the bounded hash aggregate: the kind and its input columns.
  *
- * Brace initialization lists all four members:
- *
- *  - Single-input kinds: `{kind, value_index, std::nullopt, value_nullability}`.
- *  - ARGMIN and ARGMAX also name the carried payload column: `{kind, ordering_index,
- *    payload_index, value_nullability}`.
- *  - `COUNT_ALL` reads no value column: `{kind, std::nullopt, std::nullopt,
- *    nullability::nullable}`.
+ * Brace initialization with `{kind, value_index}` covers the single-input kinds. ARGMIN and
+ * ARGMAX additionally name the carried payload column: `{kind, ordering_index,
+ * payload_index}`.
  */
 struct bounded_hash_aggregation {
   /** @brief The aggregation kind. */
@@ -60,16 +54,6 @@ struct bounded_hash_aggregation {
    * row is the output. Engaged exactly for ARGMIN/ARGMAX.
    */
   std::optional<cudf::size_type> argument_index;
-
-  /**
-   * @brief Declared nullability of the aggregation's input columns.
-   *
-   *  - It covers the value column, and for ARGMIN/ARGMAX the payload column too.
-   *  - Under `not_null` the operator omits its NULL handling of these columns (see `### Value
-   *    columns declared NOT NULL`).
-   *  - `COUNT_ALL` reads no value column, so it must stay `nullable`.
-   */
-  nullability value_nullability;
 };
 
 /**
@@ -146,28 +130,6 @@ struct bounded_hash_aggregation {
  * A group whose values are all NULL still fills its map slot. It counts toward the map
  * capacity and toward the group-count bound, so the bound must cover distinct keys regardless
  * of value nullness.
- *
- * ### Value columns declared NOT NULL
- *
- * `bounded_hash_aggregation::value_nullability` declares the value column NOT NULL, and for
- * ARGMIN/ARGMAX the payload column too. `gqe::nullability` defines which rows the declaration
- * covers. Every group then combines at least one value, so the operator drops the NULL
- * handling of the value column:
- *
- *  - The insert kernel reads no value null mask and writes no value-validity byte, which saves
- *    one byte store per combine into the map.
- *  - The map allocates no value-validity storage.
- *  - The result column is never NULL.
- *
- * The declaration is checked like the group-count bound (see `# Bound violation`):
- *
- *  - `next` sets the control block's `not_null_violation` flag when a selected row is NULL.
- *    The pass is stream-ordered and runs only for a chunk whose column has NULL values.
- *  - `finalize` throws `std::runtime_error` on the flag.
- *
- * `COUNT_VALID` writes no value-validity byte in the first place, so the declaration only
- * skips its null-mask read and the kernel counts every selected row. `COUNT_ALL` has no value
- * column to declare.
  *
  * # Bound violation
  *
@@ -273,9 +235,8 @@ class bounded_hash_aggregate_build_task final : public fold_task {
    *            bound may fill. Keep the default (see `## Map sizing`).
    *
    * @throws std::logic_error If the shape is unsupported (see `# Supported types`), an index is
-   *         negative, the bound is not positive, the load factor is out of range, or
-   *         `COUNT_ALL` declares its missing value column NOT NULL. These are planner errors:
-   *         the planner must reject the shape before constructing the task.
+   *         negative, the bound is not positive, or the load factor is out of range. These are
+   *         planner errors: the planner must reject the shape before constructing the task.
    */
   bounded_hash_aggregate_build_task(cudf::size_type key_index,
                                     bounded_hash_aggregation aggregation,
@@ -293,8 +254,6 @@ class bounded_hash_aggregate_build_task final : public fold_task {
 
   /**
    * @copydoc gqe::qep::fold_task::next
-   *
-   * @throws std::runtime_error If a column declared NOT NULL holds a NULL value in the chunk.
    */
   void next(
     state_container_view inputs,

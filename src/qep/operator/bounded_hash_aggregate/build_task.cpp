@@ -56,7 +56,7 @@ namespace qep {
 
 namespace {
 
-namespace bha = bounded_hash_aggregate::detail;
+namespace bha = bounded_hash_aggregate_detail;
 
 // -----------------------------------------------------------------------------
 // Configuration and schema validation
@@ -74,19 +74,13 @@ namespace bha = bounded_hash_aggregate::detail;
          id == cudf::type_id::DECIMAL128;
 }
 
-/**
- * @brief `true` when the aggregation's result can be NULL, requiring value-validity storage.
- *
- * Counts are never NULL, and a value column declared NOT NULL combines a value into every group.
- */
-[[nodiscard]] bool tracks_value_validity(bounded_hash_aggregation const& aggregation)
+/** @brief `true` when the aggregation's result can be NULL, requiring per-slot value validity. */
+[[nodiscard]] bool tracks_value_validity(cudf::aggregation::Kind kind)
 {
-  auto const kind        = aggregation.kind;
-  bool const can_be_null = kind == cudf::aggregation::SUM || kind == cudf::aggregation::MIN ||
-                           kind == cudf::aggregation::MAX || kind == cudf::aggregation::PRODUCT ||
-                           kind == cudf::aggregation::SUM_OF_SQUARES ||
-                           kind == cudf::aggregation::ARGMIN || kind == cudf::aggregation::ARGMAX;
-  return can_be_null && aggregation.value_nullability == nullability::nullable;
+  return kind == cudf::aggregation::SUM || kind == cudf::aggregation::MIN ||
+         kind == cudf::aggregation::MAX || kind == cudf::aggregation::PRODUCT ||
+         kind == cudf::aggregation::SUM_OF_SQUARES || kind == cudf::aggregation::ARGMIN ||
+         kind == cudf::aggregation::ARGMAX;
 }
 
 /** @brief `true` when the accumulator is the split DECIMAL128 SUM, which needs wrap counters. */
@@ -96,7 +90,7 @@ namespace bha = bounded_hash_aggregate::detail;
 }
 
 /** @brief `true` for the two-input MIN_BY/MAX_BY kinds. */
-[[nodiscard]] bool carries_payload(cudf::aggregation::Kind kind)
+[[nodiscard]] bool is_arg_kind(cudf::aggregation::Kind kind)
 {
   return kind == cudf::aggregation::ARGMIN || kind == cudf::aggregation::ARGMAX;
 }
@@ -133,7 +127,7 @@ void validate_configuration(cudf::size_type key_index,
               "(DECIMAL128 keys need an undecomposable 128-bit CAS and are deferred)",
               std::logic_error);
 
-  auto const [kind, value_column_index, argument_column_index, value_nullability] = aggregation;
+  auto const [kind, value_column_index, argument_column_index] = aggregation;
   GQE_EXPECTS(value_column_index.has_value() == (kind != cudf::aggregation::COUNT_ALL),
               "bounded_hash_aggregate_build_task: the value-column index must be disengaged "
               "exactly for COUNT_ALL",
@@ -141,16 +135,13 @@ void validate_configuration(cudf::size_type key_index,
   GQE_EXPECTS(!value_column_index.has_value() || *value_column_index >= 0,
               "bounded_hash_aggregate_build_task: value-column index must not be negative",
               std::logic_error);
-  GQE_EXPECTS(argument_column_index.has_value() == carries_payload(kind),
+  bool const is_arg_kind = kind == cudf::aggregation::ARGMIN || kind == cudf::aggregation::ARGMAX;
+  GQE_EXPECTS(argument_column_index.has_value() == is_arg_kind,
               "bounded_hash_aggregate_build_task: the argument-column index must be engaged "
               "exactly for ARGMIN/ARGMAX",
               std::logic_error);
   GQE_EXPECTS(!argument_column_index.has_value() || *argument_column_index >= 0,
               "bounded_hash_aggregate_build_task: argument-column index must not be negative",
-              std::logic_error);
-  GQE_EXPECTS(value_column_index.has_value() || value_nullability == nullability::nullable,
-              "bounded_hash_aggregate_build_task: COUNT_ALL reads no value column, so it cannot "
-              "declare one NOT NULL",
               std::logic_error);
 
   auto const result_type = output_data_types[1];
@@ -212,24 +203,6 @@ void validate_configuration(cudf::size_type key_index,
 // Input resolution
 // -----------------------------------------------------------------------------
 
-/** @brief The columns of one chunk that the insert kernel reads, resolved against the task. */
-struct insert_columns {
-  /** @brief The group key column. */
-  cudf::column_view key;
-
-  /** @brief The aggregated value column, disengaged for `COUNT_ALL`. */
-  std::optional<cudf::column_view> value;
-
-  /** @brief The ARGMIN/ARGMAX payload column, disengaged for every other kind. */
-  std::optional<cudf::column_view> payload;
-
-  /** @brief BOOL8 valid-row mask data (non-nullable), or `nullptr` for unmasked chunks. */
-  uint8_t const* row_valid;
-
-  /** @brief Number of rows in the chunk. */
-  cudf::size_type num_rows;
-};
-
 /** @brief Zero-length view used as a declared-type token for `cudf::have_same_types`. */
 [[nodiscard]] cudf::column_view declared_type_token(cudf::data_type type)
 {
@@ -260,7 +233,7 @@ void validate_chunk_schema(cudf::table_view const& table,
     "declared key output type",
     std::logic_error);
 
-  auto const [kind, value_column_index, argument_column_index, value_nullability] = aggregation;
+  auto const [kind, value_column_index, argument_column_index] = aggregation;
   if (!value_column_index.has_value()) { return; }
 
   if (*value_column_index >= table.num_columns()) {
@@ -341,24 +314,6 @@ void validate_chunk_schema(cudf::table_view const& table,
   }
 }
 
-/**
- * @brief Set the control block's `not_null_violation` flag if a selected row of the value or
- *        payload column is NULL (see the operator's `### Value columns declared NOT NULL`).
- *
- * A column without NULL values skips the device pass.
- */
-void flag_not_null_violation(insert_columns const& columns,
-                             keyed_accumulator_state& map,
-                             cuda::stream_ref stream)
-{
-  auto* const control = static_cast<bha::control_block*>(map.control());
-  for (auto const& column : {columns.value, columns.payload}) {
-    if (column.has_value() && column->has_nulls()) {
-      bha::launch_flag_selected_nulls(*column, columns.row_valid, control, stream);
-    }
-  }
-}
-
 // -----------------------------------------------------------------------------
 // Storage and insert dispatch
 // -----------------------------------------------------------------------------
@@ -417,59 +372,36 @@ struct initialize_map_fn {
   }
 };
 
-/**
- * @brief Launch the typed insert kernel over one chunk.
- *
- * The launch depends on the declared nullability of the value column and on the kind:
- *
- *  - `nullable`: the kernel reads the value and payload null masks.
- *  - `not_null`: no null mask is passed. The declaration promises that no selected row is NULL,
- *    and `flag_not_null_violation` flags a chunk that breaks the promise for `finalize`. The
- *    kernel's NOT NULL variant also writes no value validity.
- *  - Counts have no NOT NULL variant (see `GQE_BHA_INSERT_COUNT_INSTANTIATIONS`). They run the
- *    nullable variant, with the masks omitted under `not_null`.
- */
 template <typename Key, typename Input, typename Value, cudf::aggregation::Kind K>
 void run_insert(keyed_accumulator_state& map,
-                nullability value_nullability,
-                insert_columns const& columns,
+                cudf::column_view key_column,
+                cudf::column_view const* value_column,
+                cudf::column_view const* payload_column,
+                uint8_t const* row_valid,
+                cudf::size_type num_rows,
                 cuda::stream_ref stream)
 {
-  constexpr bool is_count =
-    K == cudf::aggregation::COUNT_VALID || K == cudf::aggregation::COUNT_ALL;
-  bool const reads_value_masks = value_nullability == nullability::nullable;
-
   bha::insert_column_args<Key, Input> args{};
-  args.keys            = static_cast<Key const*>(columns.key.head()) + columns.key.offset();
-  args.key_null_mask   = columns.key.null_mask();
-  args.key_mask_offset = columns.key.offset();
-  if (columns.value.has_value()) {
-    if constexpr (!is_count) {
-      args.values = static_cast<Input const*>(columns.value->head()) + columns.value->offset();
+  args.keys            = static_cast<Key const*>(key_column.head()) + key_column.offset();
+  args.key_null_mask   = key_column.null_mask();
+  args.key_mask_offset = key_column.offset();
+  if (value_column != nullptr) {
+    constexpr bool reads_values =
+      K != cudf::aggregation::COUNT_VALID && K != cudf::aggregation::COUNT_ALL;
+    if constexpr (reads_values) {
+      args.values = static_cast<Input const*>(value_column->head()) + value_column->offset();
     }
-    if (reads_value_masks) {
-      args.value_null_mask   = columns.value->null_mask();
-      args.value_mask_offset = columns.value->offset();
-    }
+    args.value_null_mask   = value_column->null_mask();
+    args.value_mask_offset = value_column->offset();
   }
-  if (columns.payload.has_value()) {
-    args.payload =
-      static_cast<uint64_t const*>(columns.payload->head()) + columns.payload->offset();
-    if (reads_value_masks) {
-      args.payload_null_mask   = columns.payload->null_mask();
-      args.payload_mask_offset = columns.payload->offset();
-    }
+  if (payload_column != nullptr) {
+    args.payload = static_cast<uint64_t const*>(payload_column->head()) + payload_column->offset();
+    args.payload_null_mask   = payload_column->null_mask();
+    args.payload_mask_offset = payload_column->offset();
   }
-  args.row_valid = columns.row_valid;
-  args.num_rows  = columns.num_rows;
-
-  if constexpr (is_count) {
-    bha::launch_insert<Key, Input, Value, K, nullability::nullable>(map, args, stream);
-  } else if (value_nullability == nullability::not_null) {
-    bha::launch_insert<Key, Input, Value, K, nullability::not_null>(map, args, stream);
-  } else {
-    bha::launch_insert<Key, Input, Value, K, nullability::nullable>(map, args, stream);
-  }
+  args.row_valid = row_valid;
+  args.num_rows  = num_rows;
+  bha::launch_insert<Key, Input, Value, K>(map, args, stream);
 }
 
 /**
@@ -508,30 +440,35 @@ struct widening_input_fn {
 /** @brief Typed call target of `dispatch_map_types` aggregating one chunk into the map. */
 struct insert_fn {
   template <typename Key, typename Value>
-  void operator()(bounded_hash_aggregation const& aggregation,
+  void operator()(cudf::aggregation::Kind kind,
                   keyed_accumulator_state& map,
-                  insert_columns const& columns,
+                  cudf::column_view key_column,
+                  cudf::column_view const* value_column,
+                  cudf::column_view const* payload_column,
+                  uint8_t const* row_valid,
+                  cudf::size_type num_rows,
                   cuda::stream_ref stream) const
   {
     constexpr bool is_integer_value =
       std::is_same_v<Value, int32_t> || std::is_same_v<Value, int64_t>;
     constexpr bool is_float_value = std::is_same_v<Value, float> || std::is_same_v<Value, double>;
 
-    auto const kind              = aggregation.kind;
-    auto const value_nullability = aggregation.value_nullability;
     switch (kind) {
       case cudf::aggregation::SUM:
         if constexpr (is_float_value) {
           run_insert<Key, Value, Value, cudf::aggregation::SUM>(
-            map, value_nullability, columns, stream);
+            map, key_column, value_column, payload_column, row_valid, num_rows, stream);
           return;
         } else if constexpr (!std::is_same_v<Value, int32_t>) {
           // The input widens into the INT64 or DECIMAL128 accumulator.
-          cudf::type_dispatcher(columns.value->type(),
+          cudf::type_dispatcher(value_column->type(),
                                 widening_input_fn<Key, Value, cudf::aggregation::SUM>{},
                                 map,
-                                value_nullability,
-                                columns,
+                                key_column,
+                                value_column,
+                                payload_column,
+                                row_valid,
+                                num_rows,
                                 stream);
           return;
         }
@@ -539,15 +476,18 @@ struct insert_fn {
       case cudf::aggregation::PRODUCT:
         if constexpr (is_float_value) {
           run_insert<Key, Value, Value, cudf::aggregation::PRODUCT>(
-            map, value_nullability, columns, stream);
+            map, key_column, value_column, payload_column, row_valid, num_rows, stream);
           return;
         } else if constexpr (std::is_same_v<Value, int64_t>) {
           // The input widens into the INT64 accumulator.
-          cudf::type_dispatcher(columns.value->type(),
+          cudf::type_dispatcher(value_column->type(),
                                 widening_input_fn<Key, Value, cudf::aggregation::PRODUCT>{},
                                 map,
-                                value_nullability,
-                                columns,
+                                key_column,
+                                value_column,
+                                payload_column,
+                                row_valid,
+                                num_rows,
                                 stream);
           return;
         }
@@ -555,15 +495,18 @@ struct insert_fn {
       case cudf::aggregation::SUM_OF_SQUARES:
         if constexpr (is_float_value) {
           run_insert<Key, Value, Value, cudf::aggregation::SUM_OF_SQUARES>(
-            map, value_nullability, columns, stream);
+            map, key_column, value_column, payload_column, row_valid, num_rows, stream);
           return;
         } else if constexpr (std::is_same_v<Value, int64_t>) {
           // The input widens into the INT64 accumulator.
-          cudf::type_dispatcher(columns.value->type(),
+          cudf::type_dispatcher(value_column->type(),
                                 widening_input_fn<Key, Value, cudf::aggregation::SUM_OF_SQUARES>{},
                                 map,
-                                value_nullability,
-                                columns,
+                                key_column,
+                                value_column,
+                                payload_column,
+                                row_valid,
+                                num_rows,
                                 stream);
           return;
         }
@@ -571,28 +514,28 @@ struct insert_fn {
       case cudf::aggregation::COUNT_VALID:
         if constexpr (is_integer_value) {
           run_insert<Key, Value, Value, cudf::aggregation::COUNT_VALID>(
-            map, value_nullability, columns, stream);
+            map, key_column, value_column, payload_column, row_valid, num_rows, stream);
           return;
         }
         break;
       case cudf::aggregation::COUNT_ALL:
         if constexpr (is_integer_value) {
           run_insert<Key, Value, Value, cudf::aggregation::COUNT_ALL>(
-            map, value_nullability, columns, stream);
+            map, key_column, value_column, payload_column, row_valid, num_rows, stream);
           return;
         }
         break;
       case cudf::aggregation::MIN:
         if constexpr (is_integer_value || is_float_value || std::is_same_v<Value, bha::two_limb>) {
           run_insert<Key, Value, Value, cudf::aggregation::MIN>(
-            map, value_nullability, columns, stream);
+            map, key_column, value_column, payload_column, row_valid, num_rows, stream);
           return;
         }
         break;
       case cudf::aggregation::MAX:
         if constexpr (is_integer_value || is_float_value || std::is_same_v<Value, bha::two_limb>) {
           run_insert<Key, Value, Value, cudf::aggregation::MAX>(
-            map, value_nullability, columns, stream);
+            map, key_column, value_column, payload_column, row_valid, num_rows, stream);
           return;
         }
         break;
@@ -600,14 +543,14 @@ struct insert_fn {
         // ARGMIN/ARGMAX dispatch on the ordering type. Their accumulator is the pair.
         if constexpr (std::is_same_v<Value, int64_t> || std::is_same_v<Value, double>) {
           run_insert<Key, Value, bha::arg_pair<Value>, cudf::aggregation::ARGMIN>(
-            map, value_nullability, columns, stream);
+            map, key_column, value_column, payload_column, row_valid, num_rows, stream);
           return;
         }
         break;
       case cudf::aggregation::ARGMAX:
         if constexpr (std::is_same_v<Value, int64_t> || std::is_same_v<Value, double>) {
           run_insert<Key, Value, bha::arg_pair<Value>, cudf::aggregation::ARGMAX>(
-            map, value_nullability, columns, stream);
+            map, key_column, value_column, payload_column, row_valid, num_rows, stream);
           return;
         }
         break;
@@ -663,8 +606,8 @@ state_container bounded_hash_aggregate_build_task::initialize(
   // capability 9.0. Checked here, where the device is bound, and before any state is
   // allocated.
   bool const needs_cas_128 =
-    carries_payload(kind) || ((kind == cudf::aggregation::MIN || kind == cudf::aggregation::MAX) &&
-                              _output_data_types[1].id() == cudf::type_id::DECIMAL128);
+    is_arg_kind(kind) || ((kind == cudf::aggregation::MIN || kind == cudf::aggregation::MAX) &&
+                          _output_data_types[1].id() == cudf::type_id::DECIMAL128);
   if (needs_cas_128) {
     auto const major =
       device_properties::instance().get<device_properties::computeCapabilityMajor>();
@@ -677,7 +620,7 @@ state_container bounded_hash_aggregate_build_task::initialize(
 
   // The kernels of the two-input ARG kinds are laid out and dispatched by the ordering
   // column's type. The declared output type is the payload's and only shapes the chunks.
-  auto const ordering_type = carries_payload(kind) ? _output_data_types[2] : _output_data_types[1];
+  auto const ordering_type = is_arg_kind(kind) ? _output_data_types[2] : _output_data_types[1];
 
   // `cuco::make_valid_extent` sizes the map at `ceil(bound / load_factor)` slots, rounded up
   // for the probing scheme and bucket size. The range check precedes it: a metadata-bug bound
@@ -709,7 +652,7 @@ state_container bounded_hash_aggregate_build_task::initialize(
   auto map = std::make_shared<keyed_accumulator_state>(
     _group_count_bound,
     std::move(storage),
-    tracks_value_validity(_aggregation) ? static_cast<std::size_t>(capacity) : std::size_t{0},
+    tracks_value_validity(kind) ? static_cast<std::size_t>(capacity) : std::size_t{0},
     uses_split_sum(kind, _output_data_types[1])
       ? static_cast<std::size_t>(capacity) * sizeof(int64_t)
       : std::size_t{0},
@@ -764,24 +707,27 @@ void bounded_hash_aggregate_build_task::next(state_container_view inputs,
       ? static_cast<uint8_t const*>(normalized.view.head()) + normalized.view.offset()
       : nullptr;
 
-  insert_columns columns{table.column(0), {}, {}, row_valid, num_rows};
+  auto const key_column = table.column(0);
+  std::optional<cudf::column_view> value_column;
   if (_materialized_aggregation.value_index.has_value()) {
-    columns.value = table.column(*_materialized_aggregation.value_index);
+    value_column = table.column(*_materialized_aggregation.value_index);
   }
+  std::optional<cudf::column_view> payload_column;
   if (_materialized_aggregation.argument_index.has_value()) {
-    columns.payload = table.column(*_materialized_aggregation.argument_index);
-  }
-  if (_aggregation.value_nullability == nullability::not_null) {
-    flag_not_null_violation(columns, map, stream);
+    payload_column = table.column(*_materialized_aggregation.argument_index);
   }
 
   auto const kind = _aggregation.kind;
   bha::dispatch_map_types(_output_data_types[0],
-                          carries_payload(kind) ? _output_data_types[2] : _output_data_types[1],
+                          is_arg_kind(kind) ? _output_data_types[2] : _output_data_types[1],
                           insert_fn{},
-                          _aggregation,
+                          kind,
                           map,
-                          columns,
+                          key_column,
+                          value_column.has_value() ? &*value_column : nullptr,
+                          payload_column.has_value() ? &*payload_column : nullptr,
+                          row_valid,
+                          num_rows,
                           stream);
 
   order_deallocation_after_stream_use(inputs, stream_handle);
@@ -805,14 +751,9 @@ state_container bounded_hash_aggregate_build_task::finalize(
   // Saturation first: saturated inserts dropped rows, so the group count below would be
   // meaningless. The saturation flag catches bounds violated past the load-factor headroom.
   GQE_EXPECTS(region.control.bound_violation == 0,
-              std::format("bounded_hash_aggregate_build_task: the map saturated and violated "
-                          "the group-count bound {}, so the bound metadata is wrong",
+              std::format("bounded_hash_aggregate_build_task: the map saturated, so the "
+                          "group-count bound {} was violated; the bound metadata is wrong",
                           _group_count_bound),
-              std::runtime_error);
-
-  GQE_EXPECTS(region.control.not_null_violation == 0,
-              "bounded_hash_aggregate_build_task: a column declared NOT NULL held a NULL in a "
-              "selected row, so the nullability metadata is wrong",
               std::runtime_error);
 
   // The occupancy histogram counts exactly the distinct in-map groups (out-of-band groups do not
@@ -824,7 +765,7 @@ state_container bounded_hash_aggregate_build_task::finalize(
   }
   GQE_EXPECTS(distinct_groups <= _group_count_bound,
               std::format("bounded_hash_aggregate_build_task: {} distinct groups exceed the "
-                          "declared group-count bound {}, so the bound metadata is wrong",
+                          "declared group-count bound {}; the bound metadata is wrong",
                           distinct_groups,
                           _group_count_bound),
               std::runtime_error);

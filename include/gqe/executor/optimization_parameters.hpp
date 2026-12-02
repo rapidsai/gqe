@@ -71,15 +71,6 @@ struct optimization_parameters_data {
     std::nullopt;  ///< Maximum memory pool size for queries (in bytes). When nullopt, resolved to
                    ///< 90% of free device memory at allocation time. Can be set explicitly via
                    ///< GQE_MAX_QUERY_MEMORY env var.
-  bool track_query_memory =
-    false;  ///< Track the query memory pool's peak usage per query and report it as a GQE-domain
-            ///< NVTX mark and a debug log line. Off by default because of the mark's cost under a
-            ///< CUPTI NVTX subscriber, such as the gqe-bench plugin. The mark's payload differs
-            ///< between queries, and CUPTI interns every distinct payload in a table that each
-            ///< later NVTX event in the process scans. After tens of thousands of distinct values,
-            ///< every query in that process runs measurably slower. Read when the task manager
-            ///< context is created, so changing it in a session has no effect. Overridable via
-            ///< GQE_TRACK_QUERY_MEMORY.
   std::size_t initial_task_manager_memory =
     10UL * 1024 * 1024 *
     1024;  ///< Initial memory pool size for task manager memory resources (in bytes). This memory
@@ -87,6 +78,10 @@ struct optimization_parameters_data {
   std::optional<std::size_t> max_task_manager_memory =
     std::nullopt;  ///< Maximum memory pool size for task manager memory resources (in bytes).
                    ///< When nullopt, each memory-resource boundary resolves its default limit.
+  std::size_t host_compute_memory_release_threshold =
+    4UL * 1024 * 1024 * 1024;  ///< Pinned memory the task manager's host compute pool keeps
+                               ///< between uses (in bytes). Idle memory above it returns to the OS
+                               ///< at the next synchronization. Defaults to 4GB.
   bool join_use_hash_map_cache =
     false;  ///< Allow multiple join tasks to reuse the same hash map. Enabling this option may
             ///< increase device-memory usage in some circumstances. Either this option or
@@ -108,26 +103,8 @@ struct optimization_parameters_data {
   bool join_use_mark_join =
     true;  // Allow semi and anti left joins to be optimized with the mark join algorithm when the
            // LHS input is smaller than the RHS. If disabled, falls back to cuDF.
-  bool use_late_materialization =
-    true;  ///< Let QEP filter, aggregate-condition, join and non-terminal Top-K outputs stay
-           ///< masked or indirect until a consumer materializes them. When disabled, QEP lowering
-           ///< gathers each of these outputs, and every Top-K output, into an ordinary table at
-           ///< the producing relation. Ignored by the legacy backend. Overridable via
-           ///< GQE_USE_LATE_MATERIALIZATION.
-  double join_materialization_threshold =
-    0.1;  ///< QEP late materialization gathers the columns of a join output's gather source when
-          ///< its output positions divided by its backing relation's rows is strictly below this
-          ///< threshold, so the output stops pinning the backing relation. Duplicate positions
-          ///< count, and the policy applies after residual filtering. Must be finite and in
-          ///< [0, 1]. Zero disables it. Ignored by the legacy backend and by early
-          ///< materialization. Overridable via GQE_JOIN_MATERIALIZATION_THRESHOLD.
   bool read_use_zero_copy = true;  ///< Enable zero-copy reads for in-memory table. When disabled,
                                    ///< read tasks copy input data to a temporary output buffer.
-  source_reader_type source_reader =
-    source_reader_type::oneshot;   ///< Storage reader family selected during QEP lowering,
-                                   ///< independently of execution_backend. `legacy_task_graph`
-                                   ///< ignores it, and qep_task_graph rejects deferred.
-                                   ///< Overridable via GQE_SOURCE_READER.
   bool use_customized_io = false;  ///< Use the customized Parquet reader if supported.
   int32_t io_bounce_buffer_size =
     4;  ///< Size in GB per worker of the page-locked CPU memory bounce
@@ -160,7 +137,8 @@ struct optimization_parameters_data {
                                     ///< customized Parquet reader for io_uring.
   bool use_overlap_mtx =
     true;  ///< Enable better overlap and pipelining by using locks in memory read task
-  bool use_partition_pruning = false;  ///< Enable partition pruning for in-memory tables.
+  bool use_partition_pruning    = false;  ///< Enable partition pruning for in-memory tables.
+  bool use_compile_time_pruning = false;  ///< Prune queries during task_graph generation.
   cudf::size_type zone_map_partition_size = 100'000;  ///< Number of rows per zone map partition.
   bool filter_use_like_shift_and =
     true;  ///< Allow like filter to be optimized for using shift_and in the middle patterns.
@@ -200,6 +178,29 @@ struct optimization_parameters_data {
   bool use_cpu_compression = false;     ///< Use CPU compression for in-memory table compression.
   int compression_level    = 10;        ///< LZ4 CPU compression level (1-12). Higher values provide
                                         ///< better compression but slower compression speed.
+  bool auto_compression_selection =
+    false;  ///< Pick each column's stored compression format automatically, by compressing it with
+            ///< the DE-decoded format and with the SM-decoded candidate set and keeping whichever
+            ///< is estimated to be cheaper to copy plus decode. When false, the primary/secondary
+            ///< ratio thresholds above decide.
+  std::string auto_compression_profile =
+    "";  ///< Calibration profile of the cost model of automatic selection, for example "b200".
+         ///< Required when auto_compression_selection is true.
+  double auto_compression_memcpy_bw_gibps =
+    -1.0;  ///< Host-to-device copy bandwidth, in GiB/s, that the cost model of automatic selection
+           ///< uses to estimate the copy time of a candidate's compressed bytes. -1 uses the value
+           ///< of the calibration profile. Any other value must be positive.
+  double auto_compression_sm_advantage =
+    -1.0;  ///< The SM-decoded representation is stored instead of the DE-decoded one only if its
+           ///< estimated total time (copy plus decode) is at least this many times lower. 1.0 means
+           ///< any speedup wins and 0 means the SM representation always wins. Larger values keep a
+           ///< margin for the SMs, because the calibration measures SM decode in isolation while
+           ///< the query's own kernels compete for the same SMs. Compares estimated times, unlike
+           ///< secondary_compression_multiplier_threshold, which compares compression ratios. -1
+           ///< uses the value of the calibration profile. Any other value must not be negative.
+  std::string compression_format_plan_path =
+    "";  ///< JSON plan of the format of every compression unit, replayed instead of choosing the
+         ///< formats. Needs auto_compression_selection. See optimizer/compression_plan.hpp.
   double in_memory_dummy_copy_multiplier =
     1.0;  ///< Target total copy multiplier for memcpy in in_memory_read_task.
           ///< Emulates slower interconnects or networks, assuming the experiment setup
@@ -275,6 +276,12 @@ optimization_parameters make_optimization_parameters(bool only_defaults = false)
 
 /**
  * @brief Validate cross-field constraints for a complete set of optimization parameters.
+ *
+ * @details Session options are applied one at a time, so a check must not require one field
+ * before another is set, and the options of one request are applied in the order of their names.
+ * That automatic compression selection has a profile, and that selection with
+ * `decompression_backend=de` has a plan, are therefore checked when a table builds its compression
+ * configuration.
  *
  * @param[in] parameters Parameters to validate.
  *

@@ -35,6 +35,7 @@
 #include <gqe/utility/helpers.hpp>
 #include <gqe/utility/logger.hpp>
 
+#include <cuda/memory_pool>
 #include <cuda/memory_resource>
 #include <cudf/types.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
@@ -64,23 +65,9 @@ using any_device_resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
 
 task_manager_context::task_manager_context(optimization_parameters params,
                                            cuda::mr::any_resource<cuda::mr::device_accessible> mr)
-  : _optimization_parameters(std::move(params))
+  : _optimization_parameters(std::move(params)), _mr(std::move(mr))
 {
   _table_memory_resource_latch = std::make_unique<std::mutex>();
-  set_query_memory_resource(std::move(mr));
-}
-
-void task_manager_context::set_query_memory_resource(any_device_resource mr)
-{
-  if (_optimization_parameters.track_query_memory) {
-    // Copies of the adaptor share one set of counters.
-    rmm::mr::statistics_resource_adaptor statistics{std::move(mr)};
-    _query_memory_statistics.emplace(statistics);
-    _mr = any_device_resource{std::move(statistics)};
-  } else {
-    _query_memory_statistics.reset();
-    _mr = std::move(mr);
-  }
   rmm::mr::set_current_device_resource(_mr);
 }
 
@@ -93,6 +80,18 @@ rmm::device_async_resource_ref task_manager_context::get_table_memory_resource(
   if (it != _table_memory_resources.end()) { return it->second; }
 
   return create_table_memory_resource_unsafe(kind);
+}
+
+rmm::device_async_resource_ref task_manager_context::get_host_compute_memory_resource()
+{
+  std::scoped_lock guard(*_host_compute_pool_latch);
+  if (!_host_compute_pool) {
+    // Memory above the release threshold returns to the OS instead of staying locked away from
+    // the tables.
+    _host_compute_pool = std::make_unique<cuda::pinned_memory_pool>(cuda::memory_pool_properties{
+      .release_threshold = _optimization_parameters.host_compute_memory_release_threshold});
+  }
+  return _host_compute_pool->as_ref();
 }
 
 shared_segment& task_manager_context::shared_memory_segment()
@@ -238,8 +237,9 @@ try
   std::shared_ptr<gqe::pgas_memory_resource> shared_upstream{std::move(upstream_mr)};
   auto pgas_upstream = cuda::mr::any_resource<cuda::mr::device_accessible>{
     memory_resource::shared_resource_adaptor{std::move(shared_upstream)}};
-  set_query_memory_resource(any_device_resource{
-    rmm::mr::pool_memory_resource{std::move(pgas_upstream), pool_bytes, pool_bytes}});
+  _mr = cuda::mr::any_resource<cuda::mr::device_accessible>{
+    rmm::mr::pool_memory_resource{std::move(pgas_upstream), pool_bytes, pool_bytes}};
+  rmm::mr::set_current_device_resource(_mr);
 
   // Taken last, so that the handler below still owns it if anything above throws.
   this->comm = std::move(comm);

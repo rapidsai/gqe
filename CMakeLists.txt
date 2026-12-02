@@ -92,6 +92,11 @@ set(RAPIDS_LOGGER_HIDE_ALL_SPDLOG_SYMBOLS
     OFF
     CACHE BOOL "" FORCE)
 rapids_cpm_rapids_logger()
+# The image installs rmm next to cuDF in cudf_ROOT (/opt/rapids), not in the
+# conda env. Find rmm there, so that GQE and libcudf use the same rmm.
+if(NOT DEFINED rmm_ROOT AND DEFINED ENV{cudf_ROOT})
+  set(rmm_ROOT "$ENV{cudf_ROOT}")
+endif()
 rapids_cpm_rmm()
 rapids_cpm_cccl()
 
@@ -183,23 +188,12 @@ if(PROJECT_IS_TOP_LEVEL)
   include(CTest)
 endif()
 
-# Test-only fault injection, such as failing SetPeerInfo on demand, and the test
-# support that reaches into internals, such as clearing the poisoned flag. Off
-# by default, so that the binaries and the library of a regular build cannot
-# fail on purpose and do not carry test-only code. The CI build enables it, and
-# the tests that rely on it skip, or are not built, without it.
+# Test-only fault injection in the task manager, such as failing SetPeerInfo on
+# demand. Off by default, so that the binaries of a regular build cannot fail on
+# purpose. The CI build enables it, and the tests that rely on it skip without
+# it.
 option(GQE_ENABLE_FAULT_INJECTION
-       "Compile test-only fault injection and test support into GQE" OFF)
-
-# It defines GQE_ENABLE_FAULT_INJECTION if the option is on, and does nothing
-# otherwise. The gqe library links it PUBLIC, so every target that uses the
-# library sees the same definition. Toggling the option therefore rebuilds
-# everything that depends on gqe.
-add_library(gqe_fault_injection INTERFACE)
-if(GQE_ENABLE_FAULT_INJECTION)
-  target_compile_definitions(gqe_fault_injection
-                             INTERFACE GQE_ENABLE_FAULT_INJECTION)
-endif()
+       "Compile test-only fault injection into the task manager" OFF)
 
 rapids_find_package(cudf CONFIG REQUIRED COMPONENTS testing)
 rapids_find_package(NVSHMEM REQUIRED)

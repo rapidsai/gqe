@@ -53,15 +53,12 @@ bounded_hash_aggregate_relation::bounded_hash_aggregate_relation(
     GQE_EXPECTS(key_index >= 0 && key_index < num_input_columns,
                 "bounded_hash_aggregate_relation: key column index is outside the input schema");
   }
-  for (auto const& [kind, value_index, value_nullability] : _values) {
+  for (auto const& [kind, value_index] : _values) {
     GQE_EXPECTS(value_index.has_value() == (kind != cudf::aggregation::COUNT_ALL),
                 "bounded_hash_aggregate_relation: the value column index must be nullopt "
                 "exactly for COUNT_ALL, which reads no column");
     GQE_EXPECTS(!value_index || (*value_index >= 0 && *value_index < num_input_columns),
                 "bounded_hash_aggregate_relation: value column index is outside the input schema");
-    GQE_EXPECTS(value_index.has_value() || value_nullability == nullability::nullable,
-                "bounded_hash_aggregate_relation: COUNT_ALL reads no column, so it cannot "
-                "declare one NOT NULL");
   }
 }
 
@@ -75,7 +72,7 @@ bounded_hash_aggregate_relation::bounded_hash_aggregate_relation(
   for (auto const key_index : _key_indices) {
     data_types.push_back(input_types[static_cast<std::size_t>(key_index)]);
   }
-  for (auto const& [kind, value_index, value_nullability] : _values) {
+  for (auto const& [kind, value_index] : _values) {
     // Counts target a 64-bit integer: unlike a single cuDF call, the operator aggregates
     // unbounded pipelined rows into one map, so a 32-bit count could wrap. All other kinds
     // follow the cuDF target type of the aggregated column.
@@ -105,12 +102,10 @@ bounded_hash_aggregate_relation::bounded_hash_aggregate_relation(
   relation_string += "\t\"key column indices\" : " + key_string + ",\n";
   std::string value_string = "[";
   for (std::size_t i = 0; i < _values.size(); ++i) {
-    auto const& [kind, value_index, value_nullability] = _values[i];
-    value_string +=
-      "{\"aggregation_kind\" : " + std::to_string(static_cast<int>(kind)) +
-      ", \"value_index\" : " + (value_index ? std::to_string(*value_index) : "null") +
-      ", \"value_not_null\" : " + (value_nullability == nullability::not_null ? "true" : "false") +
-      "}";
+    auto const& [kind, value_index] = _values[i];
+    value_string += "{\"aggregation_kind\" : " + std::to_string(static_cast<int>(kind)) +
+                    ", \"value_index\" : " + (value_index ? std::to_string(*value_index) : "null") +
+                    "}";
     if (i + 1 < _values.size()) { value_string += ", "; }
   }
   value_string += "]";

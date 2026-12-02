@@ -29,8 +29,10 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <format>
 #include <memory>
@@ -57,6 +59,9 @@ struct chunked_in_memory_writer_private : qep::task_private_state {
   }
 
   table_statistics_manager statistics;
+
+  /// Row groups numbered in the order the chunks arrive, which concurrent calls do not fix.
+  std::atomic<size_t> next_row_group{0};
 };
 
 }  // namespace
@@ -121,12 +126,10 @@ qep::state_container chunked_in_memory_write_task::initialize(
               "chunked_in_memory_write_task::initialize: task-manager context must not be null",
               std::invalid_argument);
 
-  auto const compression_config = detail::make_compression_configuration(*ctx_ref._query_context);
-  GQE_EXPECTS(compression_config.primary_compression_format == compression_format::none ||
-                ctx_ref._query_context->parameters.zone_map_partition_size > 0,
-              "Compressed in-memory writes require zone_map_partition_size > 0 because "
-              "compressed_sliced_column is the only supported compressed storage layout.",
-              std::invalid_argument);
+  auto const compression_config =
+    detail::make_compression_config(ctx_ref._query_context->parameters);
+  detail::require_partition_size_for_compressed_storage(
+    compression_config, ctx_ref._query_context->parameters.zone_map_partition_size);
 
   if (ctx_ref._query_context->parameters.zone_map_partition_size > 0) {
     for (std::size_t source_idx = 0; source_idx < _destination_column_indexes.size();
@@ -187,24 +190,34 @@ void chunked_in_memory_write_task::next(qep::state_container_view inputs,
               std::invalid_argument);
 
   auto& state = static_cast<chunked_in_memory_writer_private&>(*private_slot->data);
-  auto const compression_config = detail::make_compression_configuration(*ctx_ref._query_context);
-  auto const partition_size     = ctx_ref._query_context->parameters.zone_map_partition_size;
-  auto const table_mr = ctx_ref._task_manager_context->get_table_memory_resource(_memory_kind);
+  auto const compression_config =
+    detail::make_compression_config(ctx_ref._query_context->parameters);
+  auto const partition_size = ctx_ref._query_context->parameters.zone_map_partition_size;
+  // A plan names a row group by its position in the write, which the chunk order does not fix.
+  GQE_EXPECTS(ctx_ref._query_context->parameters.compression_format_plan_path.empty(),
+              "chunked_in_memory_write_task: replaying a compression plan is not implemented",
+              std::logic_error);
+  auto const row_group = state.next_row_group.fetch_add(1);
+  auto const table_mr  = ctx_ref._task_manager_context->get_table_memory_resource(_memory_kind);
 
   // The appender is a small non-owning handle. Give each concurrent call its own handle object
   // while all copies continue to publish into the same destination table.
   auto row_group_appender         = _row_group_appender;
   auto const row_group_statistics = std::visit(
     [&](auto& row_group_appender) {
-      return detail::write_row_group(row_group_appender,
-                                     *table,
-                                     table_mr,
-                                     _memory_kind,
-                                     _destination_column_indexes,
-                                     _data_types,
-                                     compression_config,
-                                     partition_size,
-                                     stream);
+      return detail::write_row_group(
+        row_group_appender,
+        *table,
+        table_mr,
+        _destination_column_indexes,
+        _data_types,
+        compression_config,
+        partition_size,
+        row_group,
+        /*plan=*/nullptr,
+        stream,
+        rmm::mr::get_current_device_resource_ref(),
+        ctx_ref._task_manager_context->get_host_compute_memory_resource());
     },
     row_group_appender);
 

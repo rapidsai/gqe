@@ -148,7 +148,6 @@ template <typename Mutex>
   }
 }
 
-#ifdef GQE_ENABLE_FAULT_INJECTION
 namespace detail {
 
 /**
@@ -156,13 +155,9 @@ namespace detail {
  *
  * Only for tests that poison a segment deliberately. Production code never clears the flag. Also
  * clears the flag in the attached segment, if any.
- *
- * Declared only in a build with the CMake option `GQE_ENABLE_FAULT_INJECTION`, which is off by
- * default, so that a regular build cannot un-poison a process.
  */
 void reset_shared_memory_poisoned_for_testing() noexcept;
 
 }  // namespace detail
-#endif
 
 }  // namespace gqe

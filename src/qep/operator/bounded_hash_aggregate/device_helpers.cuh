@@ -32,7 +32,7 @@
 
 namespace gqe {
 namespace qep {
-namespace bounded_hash_aggregate::detail {
+namespace bounded_hash_aggregate_detail {
 
 /**
  * @brief Device-side helpers shared by the insert and scan kernels.
@@ -386,6 +386,6 @@ __device__ __forceinline__ Value combine_values(Value lhs, Value rhs)
  */
 inline constexpr int launch_block_size = 128;
 
-}  // namespace bounded_hash_aggregate::detail
+}  // namespace bounded_hash_aggregate_detail
 }  // namespace qep
 }  // namespace gqe

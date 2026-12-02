@@ -20,7 +20,6 @@
 
 #include <gqe/physical/bounded_hash_aggregate.hpp>
 #include <gqe/physical/read.hpp>
-#include <gqe/types.hpp>
 
 #include <gtest/gtest.h>
 
@@ -72,46 +71,39 @@ TEST(BoundedHashAggregateRelationTest, NullInputThrows)
                  nullptr,
                  std::vector<cudf::size_type>{0},
                  std::vector<physical::bounded_hash_aggregate_relation::value_type>{
-                   {cudf::aggregation::SUM, 1, gqe::nullability::nullable}},
+                   {cudf::aggregation::SUM, 1}},
                  /*group_count_bound=*/42),
                std::logic_error);
 }
 
 TEST(BoundedHashAggregateRelationTest, NonPositiveBoundThrows)
 {
-  EXPECT_THROW(
-    std::ignore = make_relation({0}, {{cudf::aggregation::SUM, 1, gqe::nullability::nullable}}, 0),
-    std::logic_error);
-  EXPECT_THROW(
-    std::ignore = make_relation({0}, {{cudf::aggregation::SUM, 1, gqe::nullability::nullable}}, -1),
-    std::logic_error);
+  EXPECT_THROW(std::ignore = make_relation({0}, {{cudf::aggregation::SUM, 1}}, 0),
+               std::logic_error);
+  EXPECT_THROW(std::ignore = make_relation({0}, {{cudf::aggregation::SUM, 1}}, -1),
+               std::logic_error);
 }
 
 TEST(BoundedHashAggregateRelationTest, OutOfRangeLoadFactorThrows)
 {
-  EXPECT_THROW(std::ignore = make_relation(
-                 {0}, {{cudf::aggregation::SUM, 1, gqe::nullability::nullable}}, 42, 1.5),
+  EXPECT_THROW(std::ignore = make_relation({0}, {{cudf::aggregation::SUM, 1}}, 42, 1.5),
                std::logic_error);
-  EXPECT_THROW(std::ignore = make_relation(
-                 {0}, {{cudf::aggregation::SUM, 1, gqe::nullability::nullable}}, 42, 0.0),
+  EXPECT_THROW(std::ignore = make_relation({0}, {{cudf::aggregation::SUM, 1}}, 42, 0.0),
                std::logic_error);
 }
 
 TEST(BoundedHashAggregateRelationTest, KeyIndexOutsideInputSchemaThrows)
 {
-  EXPECT_THROW(
-    std::ignore = make_relation({4}, {{cudf::aggregation::SUM, 1, gqe::nullability::nullable}}, 42),
-    std::logic_error);
-  EXPECT_THROW(std::ignore =
-                 make_relation({-1}, {{cudf::aggregation::SUM, 1, gqe::nullability::nullable}}, 42),
+  EXPECT_THROW(std::ignore = make_relation({4}, {{cudf::aggregation::SUM, 1}}, 42),
+               std::logic_error);
+  EXPECT_THROW(std::ignore = make_relation({-1}, {{cudf::aggregation::SUM, 1}}, 42),
                std::logic_error);
 }
 
 TEST(BoundedHashAggregateRelationTest, ValueIndexOutsideInputSchemaThrows)
 {
-  EXPECT_THROW(
-    std::ignore = make_relation({0}, {{cudf::aggregation::SUM, 4, gqe::nullability::nullable}}, 42),
-    std::logic_error);
+  EXPECT_THROW(std::ignore = make_relation({0}, {{cudf::aggregation::SUM, 4}}, 42),
+               std::logic_error);
 }
 
 /**
@@ -120,11 +112,9 @@ TEST(BoundedHashAggregateRelationTest, ValueIndexOutsideInputSchemaThrows)
  */
 TEST(BoundedHashAggregateRelationTest, ValueIndexEngagementMustMatchKind)
 {
-  EXPECT_THROW(std::ignore = make_relation(
-                 {0}, {{cudf::aggregation::COUNT_ALL, 1, gqe::nullability::nullable}}, 42),
+  EXPECT_THROW(std::ignore = make_relation({0}, {{cudf::aggregation::COUNT_ALL, 1}}, 42),
                std::logic_error);
-  EXPECT_THROW(std::ignore =
-                 make_relation({0}, {{cudf::aggregation::SUM, {}, gqe::nullability::nullable}}, 42),
+  EXPECT_THROW(std::ignore = make_relation({0}, {{cudf::aggregation::SUM, {}}}, 42),
                std::logic_error);
 }
 
@@ -134,13 +124,12 @@ TEST(BoundedHashAggregateRelationTest, ValueIndexEngagementMustMatchKind)
  */
 TEST(BoundedHashAggregateRelationTest, OutputSchemaIsKeysThenValues)
 {
-  auto const relation =
-    make_relation({1, 0},
-                  {{cudf::aggregation::SUM, 0, gqe::nullability::nullable},
-                   {cudf::aggregation::SUM, 2, gqe::nullability::nullable},
-                   {cudf::aggregation::COUNT_ALL, {}, gqe::nullability::nullable},
-                   {cudf::aggregation::MIN, 0, gqe::nullability::nullable}},
-                  42);
+  auto const relation = make_relation({1, 0},
+                                      {{cudf::aggregation::SUM, 0},
+                                       {cudf::aggregation::SUM, 2},
+                                       {cudf::aggregation::COUNT_ALL, {}},
+                                       {cudf::aggregation::MIN, 0}},
+                                      42);
   auto const expected = std::vector<cudf::data_type>{cudf::data_type{cudf::type_id::INT64},
                                                      cudf::data_type{cudf::type_id::INT32},
                                                      cudf::data_type{cudf::type_id::INT64},
@@ -156,32 +145,14 @@ TEST(BoundedHashAggregateRelationTest, OutputSchemaIsKeysThenValues)
  */
 TEST(BoundedHashAggregateRelationTest, DecimalSumWidensToDecimal128)
 {
-  auto const relation =
-    make_relation({1}, {{cudf::aggregation::SUM, 3, gqe::nullability::nullable}}, 42);
+  auto const relation = make_relation({1}, {{cudf::aggregation::SUM, 3}}, 42);
   auto const expected = std::vector<cudf::data_type>{
     cudf::data_type{cudf::type_id::INT64}, cudf::data_type{cudf::type_id::DECIMAL128, -2}};
   EXPECT_EQ(relation->output_data_types(), expected);
 }
 
-/**
- * A NOT NULL declaration names the value column, which COUNT_ALL does not have. Every other
- * kind accepts it, and the relation carries it unchanged.
- */
-TEST(BoundedHashAggregateRelationTest, NotNullDeclarationNeedsAValueColumn)
-{
-  EXPECT_THROW(std::ignore = make_relation(
-                 {0}, {{cudf::aggregation::COUNT_ALL, {}, gqe::nullability::not_null}}, 42),
-               std::logic_error);
-
-  auto const relation =
-    make_relation({0}, {{cudf::aggregation::SUM, 1, gqe::nullability::not_null}}, 42);
-  ASSERT_EQ(relation->values().size(), 1);
-  EXPECT_EQ(relation->values()[0].value_nullability, gqe::nullability::not_null);
-}
-
 TEST(BoundedHashAggregateRelationTest, CarriesNoSubqueries)
 {
-  auto const relation =
-    make_relation({0}, {{cudf::aggregation::SUM, 1, gqe::nullability::nullable}}, 42);
+  auto const relation = make_relation({0}, {{cudf::aggregation::SUM, 1}}, 42);
   EXPECT_TRUE(relation->subqueries_unsafe().empty());
 }

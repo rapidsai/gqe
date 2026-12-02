@@ -319,7 +319,9 @@ TEST_F(ChunkedInMemoryReaderTest, EmitsOneOwnedChunkPerRowGroup)
   EXPECT_FALSE(task.next(iterator, ctx_ref()));
 }
 
-TEST_F(ChunkedInMemoryReaderTest, ZeroRowGroupsEachEmitAChunk)
+// Zero-row row groups produce no chunks. As with empty input, the reader emits exactly one
+// schema-carrying empty chunk before end-of-stream.
+TEST_F(ChunkedInMemoryReaderTest, ZeroRowGroupsEmitOneEmptyChunk)
 {
   row_group_storage row_groups;
   append_row_group(row_groups, {{}});
@@ -331,15 +333,13 @@ TEST_F(ChunkedInMemoryReaderTest, ZeroRowGroupsEachEmitAChunk)
                                                  device_source_metadata()};
   auto iterator = task.initialize({}, ctx_ref());
 
-  for (std::size_t i = 0; i < row_groups.size(); ++i) {
-    auto output = task.next(iterator, ctx_ref());
-    ASSERT_TRUE(output);
-    auto output_table = gqe::qep::to_table_view(*output);
-    ASSERT_TRUE(output_table);
-    EXPECT_EQ(output_table->num_rows(), 0);
-    EXPECT_EQ(output_table->num_columns(), 1);
-    EXPECT_EQ(output_table->column(0).type(), cudf::data_type{cudf::type_id::INT32});
-  }
+  auto output = task.next(iterator, ctx_ref());
+  ASSERT_TRUE(output);
+  auto output_table = gqe::qep::to_table_view(*output);
+  ASSERT_TRUE(output_table);
+  EXPECT_EQ(output_table->num_rows(), 0);
+  EXPECT_EQ(output_table->num_columns(), 1);
+  EXPECT_EQ(output_table->column(0).type(), cudf::data_type{cudf::type_id::INT32});
   EXPECT_FALSE(task.next(iterator, ctx_ref()));
 }
 

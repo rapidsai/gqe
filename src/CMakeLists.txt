@@ -108,9 +108,13 @@ add_library(
   expression/subquery.cpp
   expression/unary_op.cpp
   expression/utility.cpp
-  optimizer/calibration/b200.cpp
-  optimizer/calibration/gb200.cpp
-  optimizer/calibration/gb300.cpp
+  optimizer/calibration_tables_b200.cpp
+  optimizer/calibration_tables_gb200.cpp
+  optimizer/calibration_tables_gb200_devkit.cpp
+  optimizer/calibration_tables_gb300.cpp
+  optimizer/calibration_tables_rtx6000.cpp
+  optimizer/compression_cost_model.cpp
+  optimizer/compression_plan.cpp
   optimizer/decode_throughput.cpp
   optimizer/estimator.cpp
   optimizer/logical_optimization.cpp
@@ -162,9 +166,6 @@ add_library(
   qep/operator/bounded_hash_aggregate/build_task.cpp
   qep/operator/bounded_hash_aggregate/insert_kernels_int32.cu
   qep/operator/bounded_hash_aggregate/insert_kernels_int64.cu
-  qep/operator/bounded_hash_aggregate/insert_kernels_not_null_int32.cu
-  qep/operator/bounded_hash_aggregate/insert_kernels_not_null_int64.cu
-  qep/operator/bounded_hash_aggregate/not_null_check.cu
   qep/operator/bounded_hash_aggregate/scan_kernels_int32.cu
   qep/operator/bounded_hash_aggregate/scan_kernels_int64.cu
   qep/operator/bounded_hash_aggregate/scan_task.cpp
@@ -183,7 +184,6 @@ add_library(
   qep/operator/intermediate_state_read.cpp
   qep/operator/intermediate_state_write.cpp
   qep/operator/join_materialized_column_layout.cpp
-  qep/operator/join_materialization.cpp
   qep/operator/join_output.cpp
   qep/operator/mark_join/launchers.cu
   qep/operator/mark_join/tasks.cpp
@@ -248,6 +248,7 @@ add_library(
   storage/shared_memory.cpp
   storage/sliced_columns.cpp
   storage/sliced_columns.cu
+  utility/contiguous_partition.cpp
   utility/cuda.cpp
   utility/async_logging.cpp
   utility/cupti_range.cpp
@@ -289,9 +290,6 @@ target_include_directories(
 target_include_directories(gqe SYSTEM BEFORE PUBLIC ${ARROW_INCLUDE_DIRS})
 
 target_link_libraries(gqe PUBLIC proto)
-# PUBLIC, so that the library and everything that includes its headers agree on
-# whether the test-only code is present. gqe is not installed or exported.
-target_link_libraries(gqe PUBLIC gqe_fault_injection)
 target_link_libraries(gqe PUBLIC gqe-version)
 target_link_libraries(gqe PUBLIC gqe_device_properties)
 target_link_libraries(gqe PUBLIC cuco::cuco)
@@ -308,7 +306,9 @@ target_link_libraries(gqe PUBLIC nvtx3-cpp)
 target_link_libraries(gqe PUBLIC spdlog::spdlog)
 target_link_libraries(gqe PUBLIC substrait)
 target_link_libraries(gqe PRIVATE Boost::headers)
+target_link_libraries(gqe PRIVATE TBB::tbb)
 target_link_libraries(gqe PRIVATE Threads::Threads)
+target_link_libraries(gqe PRIVATE TBB::tbb)
 # Dynamic link nvcomp: the .so is installed alongside the executables (see
 # cmake/nvcomp.cmake) and resolved via $ORIGIN/../${GQE_INSTALL_LIBDIR} RPATH.
 target_link_libraries(gqe PUBLIC nvcomp::nvcomp)

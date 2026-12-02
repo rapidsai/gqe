@@ -54,8 +54,10 @@ struct chunked_in_memory_iterator_private : qep::task_private_state {
   std::atomic<std::size_t> next_index{0};
   std::atomic<bool> single_output_emitted{false};
   std::optional<cudf::size_type> count_only_rows;
-  /// Row groups retained by pruning; each entry is claimed once using `next_index`. If
-  /// GQE_USE_PARTITION_PRUNING=false, pruning_results simply returns the row groups themselves.
+  /**
+   * Row groups retained by pruning; each entry is claimed once using `next_index`. If
+   * GQE_USE_PARTITION_PRUNING=false, pruning_results simply returns the row groups themselves.
+   */
   std::unique_ptr<pruning_results_t> pruning_results;
 };
 
@@ -146,11 +148,10 @@ qep::state_container chunked_in_memory_read_task::initialize(
                                 : std::optional<arrow::compute::Expression>{};
 
   auto pruning_results =
-    detail::evaluate_in_memory_pruning(_row_groups,
-                                       _column_indexes,
-                                       partial_filter,
-                                       ctx_ref._query_context->parameters.use_partition_pruning,
-                                       ctx_ref._query_context->parameters.zone_map_partition_size);
+    detail::prune_row_groups(_row_groups,
+                             partial_filter,
+                             _column_indexes,
+                             ctx_ref._query_context->parameters.use_partition_pruning);
 
   auto private_state = std::make_unique<chunked_in_memory_iterator_private>();
   if (_column_indexes.empty()) {

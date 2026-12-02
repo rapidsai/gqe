@@ -188,15 +188,13 @@ class parquet_readable_view : public readable_view {
     context_reference ctx_ref,
     int32_t stage_id,
     std::vector<std::string> column_names,
-    std::vector<cudf::data_type> data_types) override;
+    std::vector<cudf::data_type> data_types,
+    std::unique_ptr<gqe::expression> partial_filter) override;
 
   /**
-   * @copydoc gqe::storage::readable_view::get_read_pipeline()
+   * @copydoc gqe::storage::readable_view::get_iterate_task()
    */
-  [[nodiscard]] qep_read_pipeline get_read_pipeline(
-    source_reader_type reader,
-    std::string table_name,
-    table_provider const* provider,
+  [[nodiscard]] std::unique_ptr<qep::iterate_task> get_iterate_task(
     std::vector<std::string> column_names,
     std::vector<cudf::data_type> data_types,
     std::optional<cudf::size_type> partition_column_idx = std::nullopt,

@@ -35,12 +35,12 @@ namespace qep {
  * inputs pass through by shared ownership. An empty input container is an executor-contract
  * violation.
  */
-class gather_task : public stateless_transform_task {
+class gather_task : public optional_transform_task {
  public:
   /** @brief Construct a task that preserves relative row order. */
-  gather_task() : stateless_transform_task(task_ordering::preserve) {}
+  gather_task() : optional_transform_task(task_ordering::preserve) {}
 
-  /** @copydoc stateless_transform_task::next */
+  /** @copydoc optional_transform_task::next */
   [[nodiscard]] std::optional<state_container> next(
     state_container_view inputs,
     context_reference ctx_ref,

@@ -17,6 +17,7 @@
 
 #include <gqe/utility/linux.hpp>
 
+#include <gqe/utility/error.hpp>
 #include <gqe/utility/logger.hpp>
 
 // Include before numaif.h so its macros do not replace the kernel's enum names.
@@ -28,6 +29,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <memory>
 #include <sstream>
@@ -172,6 +174,33 @@ cpu_set cpu_bearing_numa_nodes()
   }
 
   return numa_node_set;
+}
+
+std::size_t numa_node_memory(cpu_set const& nodes, bool free_only)
+{
+  std::size_t bytes = 0;
+  for (auto const numa_node : nodes.ids()) {
+    long long free_bytes{};
+    auto const total_bytes = numa_node_size64(numa_node, &free_bytes);
+    auto const node_bytes  = free_only ? free_bytes : total_bytes;
+    if (total_bytes < 0 || node_bytes < 0) {
+      throw std::runtime_error(
+        std::format("Failed to get memory size for NUMA node {}", numa_node));
+    }
+    bytes += static_cast<std::size_t>(node_bytes);
+  }
+  return bytes;
+}
+
+void check_numa_nodes_hold(std::size_t bytes, cpu_set const& nodes)
+{
+  auto const free_bytes = numa_node_memory(nodes, true);
+  GQE_EXPECTS(bytes <= free_bytes,
+              std::format("Cannot bind {} bytes to NUMA nodes {}: they have {} bytes free",
+                          bytes,
+                          nodes.to_list(),
+                          free_bytes),
+              std::runtime_error);
 }
 
 }  // namespace utility

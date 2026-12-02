@@ -19,14 +19,10 @@
 
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/query_context.hpp>
-#include <gqe/storage/chunked_parquet_reader.hpp>
 #include <gqe/storage/chunked_parquet_writer.hpp>
 #include <gqe/storage/hive_partitioning.hpp>
 #include <gqe/storage/oneshot_parquet_reader.hpp>
-#include <gqe/storage/parquet_footer_cache.hpp>
 #include <gqe/storage/parquet_reader.hpp>
-#include <gqe/storage/parquet_reference_iterate.hpp>
-#include <gqe/storage/parquet_resolve.hpp>
 #include <gqe/storage/readable_view.hpp>
 #include <gqe/storage/writeable_view.hpp>
 #include <gqe/utility/cuda.hpp>
@@ -427,7 +423,8 @@ std::vector<std::unique_ptr<read_task_base>> parquet_readable_view::get_read_tas
   context_reference ctx_ref,
   int32_t stage_id,
   std::vector<std::string> column_names,
-  std::vector<cudf::data_type> data_types)
+  std::vector<cudf::data_type> data_types,
+  std::unique_ptr<gqe::expression> partial_filter)
 {
   assert(!task_parameters.empty());
   assert(std::all_of(task_parameters.cbegin(),
@@ -462,14 +459,15 @@ std::vector<std::unique_ptr<read_task_base>> parquet_readable_view::get_read_tas
       std::vector<std::string> file_paths_task{_non_owning_file_paths->begin() + begin_offset,
                                                _non_owning_file_paths->begin() + end_offset};
 
-      auto read_task = std::make_unique<parquet_read_task>(ctx_ref,
-                                                           task->task_id,
-                                                           stage_id,
-                                                           std::move(file_paths_task),
-                                                           column_names,
-                                                           data_types,
-                                                           std::move(task->partial_filter),
-                                                           std::move(task->subquery_tasks));
+      auto read_task =
+        std::make_unique<parquet_read_task>(ctx_ref,
+                                            task->task_id,
+                                            stage_id,
+                                            std::move(file_paths_task),
+                                            column_names,
+                                            data_types,
+                                            partial_filter ? partial_filter->clone() : nullptr,
+                                            std::move(task->subquery_tasks));
       read_tasks.push_back(std::move(read_task));
 
       ++task, begin_offset += max_nfiles_per_instance;
@@ -479,10 +477,7 @@ std::vector<std::unique_ptr<read_task_base>> parquet_readable_view::get_read_tas
   return read_tasks;
 }
 
-qep_read_pipeline parquet_readable_view::get_read_pipeline(
-  source_reader_type reader,
-  std::string /*table_name*/,
-  table_provider const* /*provider*/,
+std::unique_ptr<qep::iterate_task> parquet_readable_view::get_iterate_task(
   std::vector<std::string> column_names,
   std::vector<cudf::data_type> data_types,
   std::optional<cudf::size_type> partition_column_idx,
@@ -493,33 +488,13 @@ qep_read_pipeline parquet_readable_view::get_read_pipeline(
               std::length_error);
   if (partial_filter != nullptr) {
     GQE_LOG_INFO(
-      "parquet_readable_view::get_read_pipeline: ignoring partial_filter pushdown hint; "
-      "Parquet read tasks do not skip data by this predicate");
+      "parquet_readable_view::get_iterate_task: ignoring partial_filter pushdown hint; the "
+      "one-shot Parquet read task does not skip data by predicate");
   }
   std::optional<hive_pruner_options> pruner;
   if (partition_column_idx) { pruner = hive_pruner_options{*partition_column_idx}; }
-  switch (reader) {
-    case source_reader_type::oneshot:
-      return {.source = std::make_unique<oneshot_parquet_read_task>(
-                *_non_owning_file_paths, std::move(column_names), std::move(data_types), pruner),
-              .resolve = nullptr};
-    case source_reader_type::chunked:
-      return {.source = std::make_unique<chunked_parquet_read_task>(
-                *_non_owning_file_paths, std::move(column_names), std::move(data_types), pruner),
-              .resolve = nullptr};
-    case source_reader_type::deferred: {
-      auto cache = std::make_shared<parquet_footer_cache>();
-      auto resolve =
-        std::make_unique<parquet_resolve_task>(cache, column_names, data_types, pruner);
-      auto source = std::make_unique<parquet_reference_iterate_task>(*_non_owning_file_paths,
-                                                                     std::move(column_names),
-                                                                     std::move(data_types),
-                                                                     pruner,
-                                                                     std::move(cache));
-      return {.source = std::move(source), .resolve = std::move(resolve)};
-    }
-  }
-  throw std::invalid_argument("parquet_readable_view: invalid source reader");
+  return std::make_unique<oneshot_parquet_read_task>(
+    *_non_owning_file_paths, std::move(column_names), std::move(data_types), std::move(pruner));
 }
 
 parquet_writeable_view::parquet_writeable_view(std::vector<std::string>* non_owning_file_paths)

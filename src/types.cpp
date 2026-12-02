@@ -69,6 +69,17 @@ std::string to_string(decompression_backend e) noexcept
   }
 }
 
+std::string to_string(column_part e) noexcept
+{
+  switch (e) {
+    case column_part::value: return "value";
+    case column_part::chars: return "chars";
+    case column_part::offsets: return "offsets";
+    case column_part::null_mask: return "null_mask";
+    default: return "unknown";
+  }
+}
+
 std::string to_string(decimal_type e) noexcept
 {
   switch (e) {
@@ -83,16 +94,6 @@ std::string to_string(execution_backend_type e) noexcept
   switch (e) {
     case execution_backend_type::legacy_task_graph: return "legacy_task_graph";
     case execution_backend_type::qep_task_graph: return "qep_task_graph";
-    default: return "unknown";
-  }
-}
-
-std::string to_string(source_reader_type e) noexcept
-{
-  switch (e) {
-    case source_reader_type::oneshot: return "oneshot";
-    case source_reader_type::chunked: return "chunked";
-    case source_reader_type::deferred: return "deferred";
     default: return "unknown";
   }
 }
@@ -154,13 +155,14 @@ execution_backend_type from_string<execution_backend_type>(std::string_view s)
 }
 
 template <>
-source_reader_type from_string<source_reader_type>(std::string_view s)
+column_part from_string<column_part>(std::string_view s)
 {
   auto n = utility::to_lower(s);
-  if (n == "oneshot") return source_reader_type::oneshot;
-  if (n == "chunked") return source_reader_type::chunked;
-  if (n == "deferred") return source_reader_type::deferred;
-  throw std::invalid_argument(std::format("Unrecognized source reader: {}", s));
+  if (n == "value") return column_part::value;
+  if (n == "chars") return column_part::chars;
+  if (n == "offsets") return column_part::offsets;
+  if (n == "null_mask") return column_part::null_mask;
+  throw std::invalid_argument(std::format("Unrecognized column part: {}", s));
 }
 
 scoped_cpu_affinity::scoped_cpu_affinity()
@@ -347,10 +349,6 @@ fixed_width_compression_statistics& fixed_width_compression_statistics::operator
   num_compressed_row_groups += other.num_compressed_row_groups;
   compressed_size += other.compressed_size;
   uncompressed_size += other.uncompressed_size;
-  primary_compressed_size += other.primary_compressed_size;
-  secondary_compressed_size += other.secondary_compressed_size;
-  num_primary_compressed_row_groups += other.num_primary_compressed_row_groups;
-  num_secondary_compressed_row_groups += other.num_secondary_compressed_row_groups;
   return *this;
 }
 
@@ -437,6 +435,7 @@ void table_statistics::append_table_statistics(const table_statistics& new_stats
   // already-aggregated `table_statistics`, so incrementing would discard the aggregate's own
   // count and under-report a multi-row-group table as 1.
   num_row_groups += new_stats.num_row_groups;
+  unit_stats.insert(unit_stats.end(), new_stats.unit_stats.begin(), new_stats.unit_stats.end());
   if (num_columns == 0 && new_stats.num_columns > 0) {
     num_columns  = new_stats.num_columns;
     column_stats = new_stats.column_stats;

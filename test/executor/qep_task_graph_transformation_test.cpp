@@ -288,9 +288,9 @@ class row_count_fold_task : public gqe::qep::fold_task {
 };
 
 /**
- * @brief Stateless transform task that keeps only the input rows whose value is `> threshold`.
+ * @brief optional_transform task that keeps only the input rows whose value is `> threshold`.
  */
-class greater_than_filter_transform_task : public gqe::qep::stateless_transform_task {
+class greater_than_filter_transform_task : public gqe::qep::optional_transform_task {
  public:
   explicit greater_than_filter_transform_task(int64_t threshold) : _threshold(threshold) {}
 
@@ -325,8 +325,8 @@ class greater_than_filter_transform_task : public gqe::qep::stateless_transform_
   int64_t _threshold;
 };
 
-/** @brief Stateless-transform stub that signals an early exit on every `next` call. */
-class no_output_transform_task : public gqe::qep::stateless_transform_task {
+/** @brief Optional-transform stub that models a pipelined input producing no output. */
+class no_output_transform_task : public gqe::qep::optional_transform_task {
  public:
   std::optional<gqe::qep::state_container> next(gqe::qep::state_container_view,
                                                 gqe::context_reference,
@@ -479,17 +479,6 @@ TEST_F(QepTaskGraphTransformTest, SingleIterateTaskLowers)
   ASSERT_TRUE(result.has_value());
   EXPECT_EQ(result->num_columns(), 1);
   EXPECT_EQ(result->num_rows(), 3);
-}
-
-TEST_F(QepTaskGraphTransformTest, RejectsDeferredReaderWhenCalledDirectly)
-{
-  auto source            = std::make_unique<single_chunk_iterate_task>();
-  auto const* source_ptr = source.get();
-  auto plan = gqe::qep::query_execution_plan_builder().add_task(std::move(source)).build();
-  get_query_ctx()->parameters.source_reader = gqe::source_reader_type::deferred;
-
-  EXPECT_THROW(std::ignore = normalize_and_lower(ctx_ref, plan, output_types(source_ptr, 1)),
-               std::invalid_argument);
 }
 
 /**
@@ -962,7 +951,7 @@ TEST_F(QepTaskGraphTransformTest, IterateThenFoldEmptyInputLowersAndExecutes)
 }
 
 /**
- * @brief An `iterate -> stateless_transform` pipeline executes through its normalized writer.
+ * @brief An `iterate -> optional_transform` pipeline executes through its normalized writer.
  */
 TEST_F(QepTaskGraphTransformTest, IterateThenTransformLowersAndExecutes)
 {
@@ -1092,9 +1081,9 @@ TEST_F(QepTaskGraphTransformTest, IterateFilterProjectMaterializesTerminalMask)
 }
 
 /**
- * @brief A three-task `iterate -> stateless_transform -> fold` QEP lowers to two stages. The
- *        transform stays in the iterate/accumulate stage, and the fold breaks the pipeline into a
- *        finalize stage. Executing the graph folds over the transform's filtered output.
+ * @brief A three-task `iterate -> optional_transform -> fold` QEP lowers to two stages — the
+ *        transform stays in the iterate/accumulate stage, the fold breaks the pipeline into a
+ *        finalize stage — and executing the graph folds over the transform's filtered output.
  */
 TEST_F(QepTaskGraphTransformTest, IterateTransformFoldLowersAndExecutes)
 {

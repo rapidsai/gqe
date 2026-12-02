@@ -19,17 +19,16 @@
 
 namespace gqe {
 namespace qep {
-namespace bounded_hash_aggregate::detail {
+namespace bounded_hash_aggregate_detail {
 
-#define GQE_BHA_INSTANTIATE_INSERT(Key, Input, Value, Kind, Nullability) \
-  template void launch_insert<Key, Input, Value, Kind, Nullability>(     \
+#define GQE_BHA_INSTANTIATE_INSERT(Key, Input, Value, Kind) \
+  template void launch_insert<Key, Input, Value, Kind>(     \
     keyed_accumulator_state&, insert_column_args<Key, Input> const&, cuda::stream_ref);
 
-GQE_BHA_INSERT_VALUE_INSTANTIATIONS(GQE_BHA_INSTANTIATE_INSERT, int64_t, nullability::nullable)
-GQE_BHA_INSERT_COUNT_INSTANTIATIONS(GQE_BHA_INSTANTIATE_INSERT, int64_t)
+GQE_BHA_INSERT_INSTANTIATIONS(GQE_BHA_INSTANTIATE_INSERT, int64_t)
 
 #undef GQE_BHA_INSTANTIATE_INSERT
 
-}  // namespace bounded_hash_aggregate::detail
+}  // namespace bounded_hash_aggregate_detail
 }  // namespace qep
 }  // namespace gqe

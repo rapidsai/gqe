@@ -24,8 +24,6 @@
 
 #include <format>
 #include <future>
-#include <mutex>
-#include <optional>
 
 namespace gqe::node_manager {
 
@@ -49,37 +47,13 @@ std::vector<nvshmem_peer_result> init_nvshmem(
 {
   auto const num_ranks = static_cast<int>(channels.size());
   std::vector<nvshmem_peer_result> peer_results(num_ranks);
-
-  // One context per rank, so that the failure of one rank can cancel the RPCs of the others.
-  std::vector<grpc::ClientContext> contexts(num_ranks);
-  std::mutex error_mutex;
-  std::optional<std::string> first_error;  // Guarded by error_mutex.
-
-  // NVSHMEM init is a collective, so the other ranks cannot finish once one has failed. They would
-  // wait until their own 180 s deadline, one after the other, before the failure surfaced. Record
-  // the first failure and cancel every RPC, so that the caller learns of it at once and can
-  // terminate the group. The error that is reported is the first one, not the cancellations that
-  // it causes.
-  auto const fail = [&](std::string message) {
-    {
-      std::scoped_lock guard(error_mutex);
-      if (!first_error) { first_error = std::move(message); }
-    }
-    for (auto& context : contexts) {
-      context.TryCancel();
-    }
-  };
-
-  // Declared after the state that the workers use, so that unwinding joins the workers (the
-  // destructor of a future from `std::async` waits) before that state is destroyed.
   std::vector<std::future<void>> futures;
-  futures.reserve(num_ranks);
 
   // NVSHMEM init is a collective — all ranks must call it concurrently.
-  auto const init_rank = [&](int rank) {
-    try {
+  for (int rank = 0; rank < num_ranks; ++rank) {
+    futures.push_back(std::async(std::launch::async, [&, rank]() {
       auto stub = proto::TaskManagerService::NewStub(channels[rank]);
-      auto& ctx = contexts[rank];
+      grpc::ClientContext ctx;
       ctx.set_deadline(std::chrono::system_clock::now() + std::chrono::seconds(180));
       proto::InitNvshmemRequest req;
       req.set_unique_id(std::string{uid_bytes});
@@ -89,38 +63,22 @@ std::vector<nvshmem_peer_result> init_nvshmem(
       proto::InitNvshmemResponse resp;
       auto status = stub->InitNvshmem(&ctx, req, &resp);
       if (!status.ok()) {
-        fail(std::format("InitNvshmem failed for rank {}: {}", rank, status.error_message()));
-        return;
+        throw std::runtime_error(
+          std::format("InitNvshmem failed for rank {}: {}", rank, status.error_message()));
       }
       if (!resp.success()) {
-        fail(std::format("InitNvshmem failed for rank {}: {}", rank, resp.error_message()));
-        return;
+        throw std::runtime_error(
+          std::format("InitNvshmem failed for rank {}: {}", rank, resp.error_message()));
       }
       peer_results[rank] = {
         .rank = rank, .pgas_base_ptr = resp.pgas_base_ptr(), .grpc_address = resp.grpc_address()};
       GQE_LOG_INFO(
         "Task manager rank {} initialized NVSHMEM (migration addr: {})", rank, resp.grpc_address());
-    } catch (std::exception const& error) {
-      // Not only an RPC failure ends the collective: an allocation or a logging failure here would
-      // leave the other ranks waiting for this one until their deadline.
-      fail(std::format("InitNvshmem failed for rank {}: {}", rank, error.what()));
-    }
-  };
-  try {
-    for (int rank = 0; rank < num_ranks; ++rank) {
-      futures.push_back(std::async(std::launch::async, init_rank, rank));
-    }
-  } catch (std::exception const& error) {
-    // The workers already started would wait for a rank that never starts. Cancel them, so that
-    // unwinding, which joins them, does not take their deadline.
-    fail(std::format("Could not start the NVSHMEM initialization of every rank: {}", error.what()));
-    throw;
+    }));
   }
-  // Every RPC has finished, or has been cancelled and returns promptly, once this loop is done.
   for (auto& f : futures) {
     f.get();
   }
-  if (first_error) { throw std::runtime_error(*first_error); }
   return peer_results;
 }
 
@@ -148,8 +106,7 @@ void distribute_peer_info(std::span<std::shared_ptr<grpc::Channel> const> channe
         std::format("SetPeerInfo failed for rank {}: {}", rank, status.error_message()));
     }
     if (!resp.success()) {
-      throw std::runtime_error(
-        std::format("SetPeerInfo failed for rank {}: {}", rank, resp.error_message()));
+      throw std::runtime_error(std::format("SetPeerInfo failed for rank {}", rank));
     }
   }
   GQE_LOG_INFO("All {} task managers bootstrapped via NVSHMEM UID", num_ranks);

@@ -17,6 +17,7 @@
 
 #include <gqe/executor/optimization_parameters.hpp>
 
+#include <gqe/optimizer/compression_cost_model.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/logger.hpp>
 
@@ -24,11 +25,11 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cmath>
 #include <cstdlib>
 #include <format>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 
 namespace {
 
@@ -217,17 +218,6 @@ gqe::execution_backend_type parse_env_variable<gqe::execution_backend_type>(
   return value;
 }
 
-template <>
-gqe::source_reader_type parse_env_variable<gqe::source_reader_type>(
-  std::string const& env_variable, const gqe::source_reader_type default_value)
-{
-  auto const val_str = std::getenv(env_variable.c_str());
-  auto const value =
-    val_str != nullptr ? gqe::from_string<gqe::source_reader_type>(val_str) : default_value;
-  GQE_LOG_DEBUG(std::format("{} = {}", env_variable, gqe::to_string(value)));
-  return value;
-}
-
 int parse_nvcomp_chunk_size(std::string const& env_variable, int const default_value)
 {
   auto const val_str = std::getenv(env_variable.c_str());
@@ -262,11 +252,12 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
 
     p.initial_query_memory = parse_env_variable("GQE_INITIAL_QUERY_MEMORY", p.initial_query_memory);
     p.max_query_memory     = parse_env_variable("GQE_MAX_QUERY_MEMORY", p.max_query_memory);
-    p.track_query_memory   = parse_env_variable("GQE_TRACK_QUERY_MEMORY", p.track_query_memory);
     p.initial_task_manager_memory =
       parse_env_variable("GQE_INITIAL_TASK_MANAGER_MEMORY", p.initial_task_manager_memory);
     p.max_task_manager_memory =
       parse_env_variable("GQE_MAX_TASK_MANAGER_MEMORY", p.max_task_manager_memory);
+    p.host_compute_memory_release_threshold = parse_env_variable(
+      "GQE_HOST_COMPUTE_MEMORY_RELEASE_THRESHOLD", p.host_compute_memory_release_threshold);
 
     p.join_use_hash_map_cache =
       parse_env_variable("GQE_JOIN_USE_HASH_MAP_CACHE", p.join_use_hash_map_cache);
@@ -281,14 +272,7 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
 
     p.join_use_mark_join = parse_env_variable("GQE_JOIN_USE_MARK_JOIN", p.join_use_mark_join);
 
-    p.use_late_materialization =
-      parse_env_variable("GQE_USE_LATE_MATERIALIZATION", p.use_late_materialization);
-
-    p.join_materialization_threshold =
-      parse_env_variable("GQE_JOIN_MATERIALIZATION_THRESHOLD", p.join_materialization_threshold);
-
     p.read_use_zero_copy = parse_env_variable("GQE_READ_USE_ZERO_COPY", p.read_use_zero_copy);
-    p.source_reader      = parse_env_variable("GQE_SOURCE_READER", p.source_reader);
 
     p.use_customized_io = parse_env_variable("GQE_USE_CUSTOMIZED_IO", p.use_customized_io);
 
@@ -336,6 +320,9 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
     p.use_partition_pruning =
       parse_env_variable("GQE_USE_PARTITION_PRUNING", p.use_partition_pruning);
 
+    p.use_compile_time_pruning =
+      parse_env_variable("GQE_USE_COMPILETIME_PRUNING", p.use_compile_time_pruning);
+
     p.zone_map_partition_size =
       parse_env_variable("GQE_ZONE_MAP_PARTITION_SIZE", p.zone_map_partition_size);
 
@@ -380,6 +367,21 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
 
     p.compression_level = parse_env_variable("GQE_COMPRESSION_LEVEL", p.compression_level);
 
+    p.auto_compression_selection =
+      parse_env_variable("GQE_AUTO_COMPRESSION_SELECTION", p.auto_compression_selection);
+
+    p.auto_compression_profile =
+      parse_env_variable("GQE_AUTO_COMPRESSION_PROFILE", p.auto_compression_profile);
+
+    p.auto_compression_memcpy_bw_gibps = parse_env_variable("GQE_AUTO_COMPRESSION_MEMCPY_BW_GIBPS",
+                                                            p.auto_compression_memcpy_bw_gibps);
+
+    p.auto_compression_sm_advantage =
+      parse_env_variable("GQE_AUTO_COMPRESSION_SM_ADVANTAGE", p.auto_compression_sm_advantage);
+
+    p.compression_format_plan_path =
+      parse_env_variable("GQE_COMPRESSION_FORMAT_PLAN_PATH", p.compression_format_plan_path);
+
     p.in_memory_dummy_copy_multiplier =
       parse_env_variable("GQE_IN_MEMORY_DUMMY_COPY_MULTIPLIER", p.in_memory_dummy_copy_multiplier);
 
@@ -409,37 +411,39 @@ optimization_parameters make_optimization_parameters(bool only_defaults)
 
 void validate_optimization_parameters(optimization_parameters const& parameters)
 {
-  // The task-graph adapters can't concatenate references, and their consumers don't take deferred
-  // columns.
-  GQE_EXPECTS(parameters.execution_backend != execution_backend_type::qep_task_graph ||
-                parameters.source_reader != source_reader_type::deferred,
-              "optimization_parameters: source_reader=deferred is not supported by qep_task_graph",
-              std::invalid_argument);
-
   GQE_EXPECTS(!parameters.morsel_max_rows.has_value() || *parameters.morsel_max_rows > 0,
               "optimization_parameters: morsel_max_rows must be positive when specified",
               std::invalid_argument);
-
-  GQE_EXPECTS(
-    std::isfinite(parameters.join_materialization_threshold) &&
-      parameters.join_materialization_threshold >= 0.0 &&
-      parameters.join_materialization_threshold <= 1.0,
-    "optimization_parameters: join_materialization_threshold must be finite and in [0, 1]",
-    std::invalid_argument);
 
   GQE_EXPECTS(!(parameters.serialize_tables_to_disk && parameters.deserialize_tables_from_disk),
               "optimization_parameters: serialize_tables_to_disk and deserialize_tables_from_disk "
               "are mutually exclusive due to undefined behavior",
               std::invalid_argument);
+
+  if (!parameters.auto_compression_profile.empty()) {
+    std::ignore = optimizer::profile_by_name(parameters.auto_compression_profile);
+  }
+
+  GQE_EXPECTS(parameters.auto_compression_memcpy_bw_gibps == -1.0 ||
+                parameters.auto_compression_memcpy_bw_gibps > 0.0,
+              "optimization_parameters: auto_compression_memcpy_bw_gibps must be -1 or positive",
+              std::invalid_argument);
+
+  GQE_EXPECTS(parameters.auto_compression_sm_advantage == -1.0 ||
+                parameters.auto_compression_sm_advantage >= 0.0,
+              "optimization_parameters: auto_compression_sm_advantage must be -1 or not negative",
+              std::invalid_argument);
+
+  // Snapshots keep the formats they were written with and do not record the decompression backend.
+  GQE_EXPECTS(!(parameters.auto_compression_selection &&
+                (parameters.serialize_tables_to_disk || parameters.deserialize_tables_from_disk)),
+              "optimization_parameters: auto_compression_selection is not supported together with "
+              "serialize_tables_to_disk or deserialize_tables_from_disk",
+              std::invalid_argument);
 }
 
 void warn_for_ignored_optimization_parameters(optimization_parameters const& parameters)
 {
-  if (parameters.execution_backend == execution_backend_type::legacy_task_graph &&
-      parameters.source_reader != source_reader_type::oneshot) {
-    GQE_LOG_WARN("source_reader={} only applies to QEP lowering; legacy_task_graph ignores it.",
-                 to_string(parameters.source_reader));
-  }
   if ((parameters.execution_backend == execution_backend_type::qep_task_graph ||
        parameters.execution_backend == execution_backend_type::legacy_task_graph) &&
       parameters.morsel_max_rows) {
@@ -448,6 +452,15 @@ void warn_for_ignored_optimization_parameters(optimization_parameters const& par
       "ignoring this setting.",
       parameters.morsel_max_rows.value(),
       to_string(parameters.execution_backend));
+  }
+  if (!parameters.auto_compression_selection &&
+      (!parameters.auto_compression_profile.empty() ||
+       parameters.auto_compression_memcpy_bw_gibps != -1.0 ||
+       parameters.auto_compression_sm_advantage != -1.0)) {
+    GQE_LOG_WARN(
+      "auto_compression_profile, auto_compression_memcpy_bw_gibps or "
+      "auto_compression_sm_advantage is set, but auto_compression_selection is off; ignoring "
+      "them.");
   }
 }
 

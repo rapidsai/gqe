@@ -21,6 +21,7 @@
 #include <gqe/utility/helpers.hpp>
 
 #include <format>
+#include <optional>
 #include <utility>
 
 namespace gqe::rpc {
@@ -34,23 +35,13 @@ proto::FixedWidthCompressionStatistics serialize_fixed_width(
   out.set_num_compressed_row_groups(stats.num_compressed_row_groups);
   out.set_compressed_size(stats.compressed_size);
   out.set_uncompressed_size(stats.uncompressed_size);
-  out.set_primary_compressed_size(stats.primary_compressed_size);
-  out.set_secondary_compressed_size(stats.secondary_compressed_size);
-  out.set_num_primary_compressed_row_groups(stats.num_primary_compressed_row_groups);
-  out.set_num_secondary_compressed_row_groups(stats.num_secondary_compressed_row_groups);
   return out;
 }
 
 fixed_width_compression_statistics deserialize_fixed_width(
   proto::FixedWidthCompressionStatistics const& pb)
 {
-  return {pb.num_compressed_row_groups(),
-          pb.compressed_size(),
-          pb.uncompressed_size(),
-          pb.primary_compressed_size(),
-          pb.secondary_compressed_size(),
-          pb.num_primary_compressed_row_groups(),
-          pb.num_secondary_compressed_row_groups()};
+  return {pb.num_compressed_row_groups(), pb.compressed_size(), pb.uncompressed_size()};
 }
 
 proto::ColumnCompressionStatistics serialize_column_compression(
@@ -83,6 +74,47 @@ column_compression_statistics deserialize_column_compression(
   }
 }
 
+proto::CompressionUnitStatistics serialize_unit(compression_unit_statistics const& unit)
+{
+  proto::CompressionUnitStatistics out;
+  out.set_column_id(unit.column_id);
+  out.set_part(static_cast<int32_t>(unit.part));
+  out.set_row_group(unit.row_group);
+  out.set_element_type(static_cast<int32_t>(unit.element_type));
+  out.set_format(static_cast<int32_t>(unit.format));
+  if (unit.backend) { out.set_backend(static_cast<int32_t>(*unit.backend)); }
+  out.set_uncompressed_size(unit.uncompressed_size);
+  out.set_compressed_size(unit.compressed_size);
+  for (auto const& candidate : unit.candidates) {
+    auto* pb_candidate = out.add_candidates();
+    pb_candidate->set_format(static_cast<int32_t>(candidate.format));
+    pb_candidate->set_compressed_size(candidate.compressed_size);
+    pb_candidate->set_backend(static_cast<int32_t>(candidate.backend));
+  }
+  return out;
+}
+
+compression_unit_statistics deserialize_unit(proto::CompressionUnitStatistics const& pb)
+{
+  compression_unit_statistics out{
+    .column_id    = pb.column_id(),
+    .part         = static_cast<column_part>(pb.part()),
+    .row_group    = pb.row_group(),
+    .element_type = static_cast<cudf::type_id>(pb.element_type()),
+    .format       = static_cast<compression_format>(pb.format()),
+    .backend = pb.has_backend() ? std::optional{static_cast<decompression_backend>(pb.backend())}
+                                : std::nullopt,
+    .uncompressed_size = pb.uncompressed_size(),
+    .compressed_size   = pb.compressed_size()};
+  out.candidates.reserve(pb.candidates_size());
+  for (auto const& candidate : pb.candidates()) {
+    out.candidates.push_back({.format  = static_cast<compression_format>(candidate.format()),
+                              .backend = static_cast<decompression_backend>(candidate.backend()),
+                              .compressed_size = candidate.compressed_size()});
+  }
+  return out;
+}
+
 }  // namespace
 
 proto::TableStatistics serialize_table_statistics(table_statistics const& stats)
@@ -95,6 +127,9 @@ proto::TableStatistics serialize_table_statistics(table_statistics const& stats)
     auto* pb_col = out.add_column_stats();
     pb_col->set_column_id(col.column_id);
     *pb_col->mutable_compression_stats() = serialize_column_compression(col.compression_stats);
+  }
+  for (auto const& unit : stats.unit_stats) {
+    *out.add_unit_stats() = serialize_unit(unit);
   }
   return out;
 }
@@ -115,6 +150,10 @@ table_statistics deserialize_table_statistics(proto::TableStatistics const& pb)
   for (auto const& col : pb.column_stats()) {
     out.column_stats.push_back(
       {col.column_id(), deserialize_column_compression(col.compression_stats())});
+  }
+  out.unit_stats.reserve(pb.unit_stats_size());
+  for (auto const& unit : pb.unit_stats()) {
+    out.unit_stats.push_back(deserialize_unit(unit));
   }
   return out;
 }

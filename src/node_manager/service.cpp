@@ -18,8 +18,6 @@
 #include <gqe/node_manager/service.hpp>
 
 #include <gqe/catalog.hpp>
-#include <gqe/node_manager/fault_boundary.hpp>
-#include <gqe/node_manager/task_manager_group.hpp>
 #include <gqe/utility/cudf_to_arrow.hpp>
 #include <gqe/utility/logger.hpp>
 #include <gqe/utility/uuid.hpp>
@@ -55,23 +53,6 @@ arrow::Result<std::shared_ptr<arrow::Buffer>> serialize_schema_to_ipc(
 
 constexpr std::string_view default_catalog_name   = "gqe-default-catalog";
 constexpr std::string_view default_db_schema_name = "gqe-default-schema";
-
-/**
- * @brief Map an exception from an operation to the status that the client gets.
- *
- * An operation that a failing group cut short is `Unavailable`, so that a client can tell it from a
- * bad query, which is `UnknownError`, and retry. A node that is shutting down, because it has no
- * task managers or because its shared memory is unrecoverable, is `UnknownError`: it does not come
- * back by itself, so a client that retried would only reach a node that is exiting.
- */
-arrow::Status to_flight_status(std::exception const& error)
-{
-  if (dynamic_cast<task_manager_group_failed_error const*>(&error) != nullptr) {
-    return arrow::flight::MakeFlightError(arrow::flight::FlightStatusCode::Unavailable,
-                                          error.what());
-  }
-  return arrow::Status::UnknownError(error.what());
-}
 
 }  // namespace
 
@@ -221,7 +202,7 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::execute_subst
   } catch (std::invalid_argument const& e) {
     return arrow::Status::Invalid(e.what());
   } catch (std::exception const& e) {
-    return to_flight_status(e);
+    return arrow::Status::UnknownError(e.what());
   }
 
   if (!result_batch) {
@@ -241,7 +222,7 @@ arrow::Result<std::unique_ptr<arrow::flight::FlightInfo>> service::execute_physi
   } catch (std::invalid_argument const& e) {
     return arrow::Status::Invalid(e.what());
   } catch (std::exception const& e) {
-    return to_flight_status(e);
+    return arrow::Status::UnknownError(e.what());
   }
 
   if (!result_batch) {
@@ -317,7 +298,7 @@ arrow::Result<int64_t> service::execute_substrait_write(std::string const& plan_
   } catch (std::invalid_argument const& e) {
     return arrow::Status::Invalid(e.what());
   } catch (std::exception const& e) {
-    return to_flight_status(e);
+    return arrow::Status::UnknownError(e.what());
   }
 }
 

@@ -10,7 +10,6 @@ add_executable(
   fault_boundary.cpp
   service.cpp
   spawn.cpp
-  task_manager_group.cpp
   nvshmem_bootstrap.cpp
   context.cpp
   log_drain.cpp

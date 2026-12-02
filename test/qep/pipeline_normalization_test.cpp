@@ -92,11 +92,11 @@ class test_iterate_task final : public qep::iterate_task, public identified_task
   }
 };
 
-/** @brief Stateless-transform stub with a stable numeric identity for graph assertions. */
-class test_stateless_transform_task final : public qep::stateless_transform_task,
-                                            public identified_task {
+/** @brief Optional-transform stub with a stable numeric identity for graph assertions. */
+class test_optional_transform_task final : public qep::optional_transform_task,
+                                           public identified_task {
  public:
-  explicit test_stateless_transform_task(int id) : identified_task(id) {}
+  explicit test_optional_transform_task(int id) : identified_task(id) {}
 
   std::optional<qep::state_container> next(qep::state_container_view,
                                            gqe::context_reference,
@@ -108,7 +108,7 @@ class test_stateless_transform_task final : public qep::stateless_transform_task
 
   std::unique_ptr<qep::task> clone() const override
   {
-    return std::make_unique<test_stateless_transform_task>(id());
+    return std::make_unique<test_optional_transform_task>(id());
   }
 };
 
@@ -285,7 +285,7 @@ TEST(QepPipelineNormalizationTest, CompletesIterateTerminalWithGatherAndWriter)
 TEST(QepPipelineNormalizationTest, ReturnsMetadataForTheOwnedNormalizedPlan)
 {
   auto source         = std::make_unique<test_iterate_task>(1);
-  auto transform      = std::make_unique<test_stateless_transform_task>(2);
+  auto transform      = std::make_unique<test_optional_transform_task>(2);
   auto* source_ptr    = source.get();
   auto* transform_ptr = transform.get();
   auto original       = qep::query_execution_plan_builder()
@@ -331,7 +331,7 @@ TEST(QepPipelineNormalizationTest, ReturnsMetadataForTheOwnedNormalizedPlan)
 TEST(QepPipelineNormalizationTest, CompletesTransformTerminalUnconditionallyWithGatherAndWriter)
 {
   auto source         = std::make_unique<test_iterate_task>(1);
-  auto transform      = std::make_unique<test_stateless_transform_task>(2);
+  auto transform      = std::make_unique<test_optional_transform_task>(2);
   auto* source_ptr    = source.get();
   auto* transform_ptr = transform.get();
   auto original       = qep::query_execution_plan_builder()
@@ -366,7 +366,7 @@ TEST(QepPipelineNormalizationTest, InsertsReaderAfterFoldForPipelinedSuccessors)
 {
   auto source         = std::make_unique<test_iterate_task>(1);
   auto first_fold     = std::make_unique<test_fold_task>(2);
-  auto transform      = std::make_unique<test_stateless_transform_task>(3);
+  auto transform      = std::make_unique<test_optional_transform_task>(3);
   auto second_fold    = std::make_unique<test_fold_task>(4);
   auto* source_ptr    = source.get();
   auto* first_ptr     = first_fold.get();
@@ -434,8 +434,8 @@ TEST(QepPipelineNormalizationTest, ReusesReaderAcrossDiamondBranches)
 {
   auto source      = std::make_unique<test_iterate_task>(1);
   auto first_fold  = std::make_unique<test_fold_task>(2);
-  auto left        = std::make_unique<test_stateless_transform_task>(3);
-  auto right       = std::make_unique<test_stateless_transform_task>(4);
+  auto left        = std::make_unique<test_optional_transform_task>(3);
+  auto right       = std::make_unique<test_optional_transform_task>(4);
   auto sink        = std::make_unique<test_fold_task>(5);
   auto* source_ptr = source.get();
   auto* first_ptr  = first_fold.get();
@@ -709,7 +709,7 @@ TEST(QepPipelineNormalizationTest, NormalizesMixedPredecessorsAndPreservesFanInO
   auto materialized_source      = std::make_unique<test_iterate_task>(1);
   auto materialized             = std::make_unique<test_fold_task>(2);
   auto pipelined_source         = std::make_unique<test_iterate_task>(3);
-  auto successor                = std::make_unique<test_stateless_transform_task>(4);
+  auto successor                = std::make_unique<test_optional_transform_task>(4);
   auto* materialized_source_ptr = materialized_source.get();
   auto* materialized_ptr        = materialized.get();
   auto* pipelined_source_ptr    = pipelined_source.get();
@@ -771,8 +771,8 @@ TEST(QepPipelineNormalizationTest, RejectsInvalidRootsAndCycles)
   EXPECT_THROW(std::ignore = normalize(invalid_root), std::logic_error);
 
   auto source      = std::make_unique<test_iterate_task>(1);
-  auto left        = std::make_unique<test_stateless_transform_task>(2);
-  auto right       = std::make_unique<test_stateless_transform_task>(3);
+  auto left        = std::make_unique<test_optional_transform_task>(2);
+  auto right       = std::make_unique<test_optional_transform_task>(3);
   auto* source_ptr = source.get();
   auto* left_ptr   = left.get();
   auto* right_ptr  = right.get();
@@ -792,7 +792,7 @@ qep::query_execution_plan make_bypass_plan()
 {
   auto bypass_source      = std::make_unique<test_iterate_task>(4);
   auto breaker            = std::make_unique<test_fold_task>(5);
-  auto bypass             = std::make_unique<test_stateless_transform_task>(6);
+  auto bypass             = std::make_unique<test_optional_transform_task>(6);
   auto rejoin             = std::make_unique<test_stateful_transform_task>(7);
   auto* bypass_source_ptr = bypass_source.get();
   auto* breaker_ptr       = breaker.get();
@@ -1047,8 +1047,8 @@ TEST_F(QepBypassOrderingTest, PreservesFanInWhenSelectingBypassCuts)
 TEST(QepPipelineNormalizationTest, PreservesStreamingDiamond)
 {
   auto source            = std::make_unique<test_iterate_task>(1);
-  auto left              = std::make_unique<test_stateless_transform_task>(2);
-  auto right             = std::make_unique<test_stateless_transform_task>(3);
+  auto left              = std::make_unique<test_optional_transform_task>(2);
+  auto right             = std::make_unique<test_optional_transform_task>(3);
   auto sink              = std::make_unique<test_fold_task>(4);
   auto const* source_ptr = source.get();
   auto const* left_ptr   = left.get();
@@ -1082,7 +1082,7 @@ TEST_P(QepBypassFanInTest, RejectsReplayWithoutPartitionAndRowCorrespondence)
   if (has_independent_input) {
     other = std::make_unique<test_iterate_task>(4);
   } else {
-    other = std::make_unique<test_stateless_transform_task>(4);
+    other = std::make_unique<test_optional_transform_task>(4);
   }
   auto const* source_ptr = source.get();
   auto const* fold_ptr   = fold.get();
@@ -1098,7 +1098,7 @@ TEST_P(QepBypassFanInTest, RejectsReplayWithoutPartitionAndRowCorrespondence)
     .add_successor(source_ptr, probe_ptr);
   if (!has_independent_input) { builder.add_successor(source_ptr, other_ptr); }
   if (has_downstream_fan_in) {
-    auto sink            = std::make_unique<test_stateless_transform_task>(5);
+    auto sink            = std::make_unique<test_optional_transform_task>(5);
     auto const* sink_ptr = sink.get();
     builder.add_task(std::move(sink))
       .add_successor(probe_ptr, sink_ptr)
@@ -1356,7 +1356,7 @@ TEST_F(QepOrderedReaderTest, UnknownTaskEndsOrderingGuarantee)
                                            std::vector{cudf::order::ASCENDING},
                                            std::vector{cudf::null_order::AFTER},
                                            std::vector{cudf::data_type{cudf::type_id::INT64}});
-  auto unknown      = std::make_unique<test_stateless_transform_task>(2);
+  auto unknown      = std::make_unique<test_optional_transform_task>(2);
   auto bounded      = std::make_unique<qep::intermediate_state_read_task>(2);
   auto* source_ptr  = source.get();
   auto* sort_ptr    = sort.get();

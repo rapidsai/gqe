@@ -27,7 +27,7 @@
 
 namespace gqe {
 namespace qep {
-namespace bounded_hash_aggregate::detail {
+namespace bounded_hash_aggregate_detail {
 
 /**
  * @brief Device-storage layout of the bounded hash aggregate map.
@@ -346,22 +346,14 @@ struct alignas(16) out_of_band_group {
 /**
  * @brief Fixed-size control block leading the map state's control region.
  *
- * The **control region** is the control block followed by the occupancy histogram (see
- * `histogram_segment_slots`). `control_region_bytes` computes its total size. The block is
- * initialized together with the slots, and `finalize` reads it once after the build.
+ * Holds the two out-of-band group accumulators and the bound-violation flag. Initialized
+ * together with the slots. The **control region** is the control block followed by the occupancy
+ * histogram (see `histogram_segment_slots`). `control_region_bytes` computes its total size.
  */
 struct alignas(16) control_block {
-  /** @brief Accumulator of the NULL-key group. */
   out_of_band_group null_key;
-
-  /** @brief Accumulator of the sentinel-key group. */
   out_of_band_group sentinel_key;
-
-  /** @brief Set by a saturated insert, which violates the group-count bound. */
   int32_t bound_violation;
-
-  /** @brief Set by a NULL in a selected row of a column declared NOT NULL. */
-  int32_t not_null_violation;
 };
 
 /**
@@ -448,6 +440,6 @@ struct insert_column_args {
   int32_t num_rows;
 };
 
-}  // namespace bounded_hash_aggregate::detail
+}  // namespace bounded_hash_aggregate_detail
 }  // namespace qep
 }  // namespace gqe

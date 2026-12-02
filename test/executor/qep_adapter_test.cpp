@@ -1007,12 +1007,12 @@ TEST_F(FoldAdapterTest, ConcurrentAccumulatesAreOrderedAfterInitializeDeviceWork
 }
 
 /**
- * @brief Stateless transform task that keeps only the input rows whose value is `> threshold`.
+ * @brief optional_transform task that keeps only the input rows whose value is `> threshold`.
  *
  * When no row passes, it emits an empty (zero-row) table that still carries the schema, rather
  * than `nullopt`.
  */
-class greater_than_filter_transform_task : public gqe::qep::stateless_transform_task {
+class greater_than_filter_transform_task : public gqe::qep::optional_transform_task {
  public:
   explicit greater_than_filter_transform_task(int64_t threshold) : _threshold(threshold) {}
 
@@ -1048,9 +1048,9 @@ class greater_than_filter_transform_task : public gqe::qep::stateless_transform_
 };
 
 /**
- * @brief Stateless transform task that signals an early exit on every `next` call.
+ * @brief optional_transform task that produces no output at all.
  */
-class nullopt_transform_task : public gqe::qep::stateless_transform_task {
+class nullopt_transform_task : public gqe::qep::optional_transform_task {
  public:
   std::optional<gqe::qep::state_container> next(gqe::qep::state_container_view,
                                                 gqe::context_reference,
@@ -1067,13 +1067,13 @@ class nullopt_transform_task : public gqe::qep::stateless_transform_task {
 };
 
 /**
- * @brief Stateless transform task that horizontally concatenates its inputs. Its output places the
+ * @brief optional_transform task that horizontally concatenates its inputs — its output places the
  *        input columns side by side, in dependency order.
  *
  * With N pipelined predecessors contributing one column each, the output carries N columns, one per
  * predecessor. Used to verify the adapter's N-ary input concatenation.
  */
-class horizontal_concat_transform_task : public gqe::qep::stateless_transform_task {
+class horizontal_concat_transform_task : public gqe::qep::optional_transform_task {
  public:
   std::optional<gqe::qep::state_container> next(gqe::qep::state_container_view inputs,
                                                 gqe::context_reference,
@@ -1094,9 +1094,9 @@ class horizontal_concat_transform_task : public gqe::qep::stateless_transform_ta
   }
 };
 
-class StatelessTransformAdapterTest : public gqe::test::BaseFixture {
+class OptionalTransformAdapterTest : public gqe::test::BaseFixture {
  protected:
-  StatelessTransformAdapterTest() : ctx_ref{get_task_manager_ctx(), get_query_ctx()} {}
+  OptionalTransformAdapterTest() : ctx_ref{get_task_manager_ctx(), get_query_ctx()} {}
 
   /**
    * @brief Build an upstream `executed_task` that emits a single-column `int64` table.
@@ -1116,11 +1116,11 @@ class StatelessTransformAdapterTest : public gqe::test::BaseFixture {
 /**
  * @brief The adapter runs the wrapped transform on its predecessor's result and emits the output.
  */
-TEST_F(StatelessTransformAdapterTest, RunsTransformOnPredecessorResult)
+TEST_F(OptionalTransformAdapterTest, RunsTransformOnPredecessorResult)
 {
   auto upstream = make_upstream({10, 20, 30}, /*task_id=*/0);
 
-  auto adapter = std::make_unique<gqe::stateless_transform_adapter_task>(
+  auto adapter = std::make_unique<gqe::optional_transform_adapter_task>(
     ctx_ref,
     /*task_id=*/1,
     /*stage_id=*/0,
@@ -1140,13 +1140,13 @@ TEST_F(StatelessTransformAdapterTest, RunsTransformOnPredecessorResult)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(tv->column(0), expected);
 }
 
-TEST_F(StatelessTransformAdapterTest, RunsQepFilterAndPublishesMaskedTable)
+TEST_F(OptionalTransformAdapterTest, RunsQepFilterAndPublishesMaskedTable)
 {
   auto upstream  = make_upstream({10, 20, 30}, /*task_id=*/0);
   auto condition = std::make_unique<gqe::greater_expression>(
     std::make_shared<gqe::column_reference_expression>(0),
     std::make_shared<gqe::literal_expression<int64_t>>(15));
-  auto adapter = std::make_unique<gqe::stateless_transform_adapter_task>(
+  auto adapter = std::make_unique<gqe::optional_transform_adapter_task>(
     ctx_ref,
     /*task_id=*/1,
     /*stage_id=*/0,
@@ -1164,7 +1164,7 @@ TEST_F(StatelessTransformAdapterTest, RunsQepFilterAndPublishesMaskedTable)
   EXPECT_EQ(masked->columns.num_rows(), 3);
 }
 
-TEST_F(StatelessTransformAdapterTest, RunsQepProjectAndPreservesReferencedState)
+TEST_F(OptionalTransformAdapterTest, RunsQepProjectAndPreservesReferencedState)
 {
   auto first = gqe::qep::make_shared_state(
     gqe::qep::state_kind::cudf_column{int64_column_wrapper{1, 2, 3}.release()},
@@ -1179,7 +1179,7 @@ TEST_F(StatelessTransformAdapterTest, RunsQepProjectAndPreservesReferencedState)
   expressions.push_back(
     std::make_unique<gqe::add_expression>(std::make_shared<gqe::column_reference_expression>(0),
                                           std::make_shared<gqe::literal_expression<int64_t>>(5)));
-  auto adapter = std::make_unique<gqe::stateless_transform_adapter_task>(
+  auto adapter = std::make_unique<gqe::optional_transform_adapter_task>(
     ctx_ref,
     /*task_id=*/1,
     /*stage_id=*/0,
@@ -1204,11 +1204,11 @@ TEST_F(StatelessTransformAdapterTest, RunsQepProjectAndPreservesReferencedState)
 /**
  * @brief A filter that drops every row still emits a schema-correct empty (zero-row) table.
  */
-TEST_F(StatelessTransformAdapterTest, FilterDroppingAllRowsEmitsEmptyTable)
+TEST_F(OptionalTransformAdapterTest, FilterDroppingAllRowsEmitsEmptyTable)
 {
   auto upstream = make_upstream({1, 2, 3}, /*task_id=*/0);
 
-  auto adapter = std::make_unique<gqe::stateless_transform_adapter_task>(
+  auto adapter = std::make_unique<gqe::optional_transform_adapter_task>(
     ctx_ref,
     /*task_id=*/1,
     /*stage_id=*/0,
@@ -1226,13 +1226,13 @@ TEST_F(StatelessTransformAdapterTest, FilterDroppingAllRowsEmitsEmptyTable)
 }
 
 /**
- * @brief A `nullopt` result (an early exit) is forwarded as an empty container, not an error.
+ * @brief A `nullopt` result (no output at all) is forwarded as an empty container, not an error.
  */
-TEST_F(StatelessTransformAdapterTest, NulloptResultEmitsEmptyContainer)
+TEST_F(OptionalTransformAdapterTest, NulloptResultEmitsEmptyContainer)
 {
   auto upstream = make_upstream({1, 2, 3}, /*task_id=*/0);
 
-  auto adapter = std::make_unique<gqe::stateless_transform_adapter_task>(
+  auto adapter = std::make_unique<gqe::optional_transform_adapter_task>(
     ctx_ref,
     /*task_id=*/1,
     /*stage_id=*/0,
@@ -1253,12 +1253,12 @@ TEST_F(StatelessTransformAdapterTest, NulloptResultEmitsEmptyContainer)
  * The wrapped transform would throw on a non-table input, so completing cleanly proves the
  * adapter never invoked it.
  */
-TEST_F(StatelessTransformAdapterTest, EmptyPredecessorInputSkipsTransformAndPropagates)
+TEST_F(OptionalTransformAdapterTest, EmptyPredecessorInputSkipsTransformAndPropagates)
 {
   auto upstream =
     std::make_shared<executed_qep_state_task>(ctx_ref, /*task_id=*/0, gqe::qep::state_container{});
 
-  auto adapter = std::make_unique<gqe::stateless_transform_adapter_task>(
+  auto adapter = std::make_unique<gqe::optional_transform_adapter_task>(
     ctx_ref,
     /*task_id=*/1,
     /*stage_id=*/0,
@@ -1280,14 +1280,14 @@ TEST_F(StatelessTransformAdapterTest, EmptyPredecessorInputSkipsTransformAndProp
  * pipelined predecessor per adapter, so a partial exit indicates an executor bug and fails
  * loudly instead of guessing zip semantics.
  */
-TEST_F(StatelessTransformAdapterTest, PartialUpstreamEarlyExitIsRejected)
+TEST_F(OptionalTransformAdapterTest, PartialUpstreamEarlyExitIsRejected)
 {
   auto exited     = std::make_shared<executed_qep_state_task>(ctx_ref,
                                                           /*task_id=*/0,
                                                           gqe::qep::state_container{});
   auto productive = make_upstream({1, 2, 3}, /*task_id=*/1);
 
-  auto adapter = std::make_unique<gqe::stateless_transform_adapter_task>(
+  auto adapter = std::make_unique<gqe::optional_transform_adapter_task>(
     ctx_ref,
     /*task_id=*/2,
     /*stage_id=*/0,
@@ -1301,12 +1301,12 @@ TEST_F(StatelessTransformAdapterTest, PartialUpstreamEarlyExitIsRejected)
  * @brief The adapter concatenates multiple pipelined predecessors into a single `next` input,
  *        preserving dependency order.
  */
-TEST_F(StatelessTransformAdapterTest, ConcatenatesMultiplePipelinedInputs)
+TEST_F(OptionalTransformAdapterTest, ConcatenatesMultiplePipelinedInputs)
 {
   auto upstream_a = make_upstream({10, 20, 30}, /*task_id=*/0);
   auto upstream_b = make_upstream({40, 50, 60}, /*task_id=*/1);
 
-  auto adapter = std::make_unique<gqe::stateless_transform_adapter_task>(
+  auto adapter = std::make_unique<gqe::optional_transform_adapter_task>(
     ctx_ref,
     /*task_id=*/2,
     /*stage_id=*/0,

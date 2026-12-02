@@ -37,7 +37,7 @@
 
 namespace gqe {
 namespace qep {
-namespace bounded_hash_aggregate::detail {
+namespace bounded_hash_aggregate_detail {
 
 namespace cg = cooperative_groups;
 
@@ -73,7 +73,6 @@ __global__ void initialize_control_kernel(control_block* control, Value identity
   control->null_key                      = group;
   control->sentinel_key                  = group;
   control->bound_violation               = 0;
-  control->not_null_violation            = 0;
 }
 
 /**
@@ -272,6 +271,6 @@ void launch_append_out_of_band(control_block const* control,
   GQE_CUDA_TRY(cudaPeekAtLastError());
 }
 
-}  // namespace bounded_hash_aggregate::detail
+}  // namespace bounded_hash_aggregate_detail
 }  // namespace qep
 }  // namespace gqe

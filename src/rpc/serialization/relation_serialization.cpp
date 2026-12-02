@@ -209,11 +209,10 @@ class serialize_visitor : public physical::relation_visitor {
     *msg->mutable_child() = serialize_relation(children[0]);
     for (auto const key_index : rel->key_indices())
       msg->add_key_indices(key_index);
-    for (auto const& [kind, value_index, value_nullability] : rel->values()) {
+    for (auto const& [kind, value_index] : rel->values()) {
       auto* val = msg->add_values();
       val->set_aggregation_kind(static_cast<int32_t>(kind));
       if (value_index) { val->set_value_index(*value_index); }
-      val->set_value_not_null(value_nullability == nullability::not_null);
     }
     msg->set_group_count_bound(rel->group_count_bound());
     if (rel->desired_load_factor()) { msg->set_desired_load_factor(*rel->desired_load_factor()); }

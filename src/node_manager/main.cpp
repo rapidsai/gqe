@@ -86,7 +86,11 @@ void print_usage(char const* program)
             << "  --shmem-policy <name>          Shared memory segment layout policy (default: "
             << gqe::to_string(gqe::default_shmem_policy) << ")\n"
             << "                                 Values: single_arena_unplaced, "
-               "per_node_arenas_bound_overflow\n";
+               "per_node_arenas_bound_overflow, strict_node_bound\n"
+            << "  --shmem-nodes <list>           NUMA nodes to bind the segment to, such as 0 or "
+               "0,2-3\n"
+            << "                                 (required by strict_node_bound, rejected "
+               "otherwise)\n";
 }
 
 std::shared_ptr<gqe::node_manager::log_drain> initialize_logging()
@@ -168,10 +172,25 @@ int main(int argc, char* argv[])
       config.query_timeout = std::chrono::seconds(std::stoi(argv[++i]));
     } else if (arg == "--shmem-policy" && i + 1 < argc) {
       config.shmem_policy = gqe::from_string<gqe::segment_layout_policy_type>(argv[++i]);
+    } else if (arg == "--shmem-nodes" && i + 1 < argc) {
+      try {
+        config.shmem_nodes = gqe::parse_node_list(argv[++i]);
+      } catch (std::invalid_argument const& e) {
+        std::cerr << "Error: " << e.what() << "\n";
+        print_usage(argv[0]);
+        return exit_code::failure;
+      }
     } else {
       print_usage(argv[0]);
       return exit_code::failure;
     }
+  }
+
+  if (gqe::takes_node_set(config.shmem_policy) != config.shmem_nodes.has_value()) {
+    std::cerr << "Error: --shmem-nodes is required by --shmem-policy strict_node_bound and "
+                 "rejected by every other policy\n";
+    print_usage(argv[0]);
+    return exit_code::failure;
   }
 
   if (config.task_manager_binary.empty()) {

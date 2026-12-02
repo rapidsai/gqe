@@ -19,6 +19,7 @@
 
 #include <gqe/context_reference.hpp>
 #include <gqe/executor/write.hpp>
+#include <gqe/optimizer/compression_plan.hpp>
 #include <gqe/optimizer/statistics.hpp>
 #include <gqe/qep/task.hpp>
 
@@ -42,6 +43,11 @@ class writeable_view {
   struct task_parameters {
     int32_t task_id;                  /**< Globally unique identifier of the task. */
     std::shared_ptr<gqe::task> input; /** The input table to be written. */
+    /// Position of the input among the inputs of the write. The row group it becomes is named by
+    /// it in the compression unit statistics and in a compression plan.
+    size_t row_group = 0;
+    /// The formats a replayed plan gives the units of the table, or null.
+    std::shared_ptr<optimizer::table_compression_plan const> compression_plan = nullptr;
   };
 
   virtual ~writeable_view() = default;

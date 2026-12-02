@@ -21,6 +21,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -109,6 +110,18 @@ enum class segment_layout_policy_type : std::uint32_t {
    */
   per_node_arenas_bound_overflow,
 
+  /**
+   * One arena spanning the mapping, bound strictly to a chosen set of NUMA nodes.
+   *
+   * - Node set: Required. Every node in it must be a permitted CPU-bearing node.
+   * - Placement: Every page of the arena, which is the mapping after its header, lies on the chosen
+   *   nodes and never on another node. The header pages follow first touch.
+   * - Capacity: The nodes must be able to supply the segment. @ref utility::check_numa_nodes_hold
+   * refuses a size that they cannot.
+   * - Allocation size: A single allocation is limited to the arena.
+   */
+  strict_node_bound,
+
   num_policies  ///< Number of policies. Names no policy.
 };
 
@@ -133,16 +146,52 @@ template <>
   std::string_view s);
 
 /**
+ * @brief Parse a NUMA node list such as "0", "0,2", or "0-3,6".
+ *
+ * @param[in] s Comma-separated node ids and inclusive ranges, as `numactl` accepts.
+ * @throw std::invalid_argument in these cases:
+ * - @p s is empty or malformed.
+ * - @p s has a descending range.
+ * - @p s names a node that a CPU set cannot hold.
+ */
+[[nodiscard]] cpu_set parse_node_list(std::string_view s);
+
+/**
+ * @brief Return whether @p policy places the segment on a node set its creator chooses.
+ */
+[[nodiscard]] bool takes_node_set(segment_layout_policy_type policy) noexcept;
+
+/**
+ * @brief Check that @p nodes suits @p policy, without planning a layout.
+ *
+ * This lets a caller reject a node set before it sizes the segment from that set's memory.
+ * @ref plan_segment_layout applies the same checks.
+ *
+ * @throw std::invalid_argument in these cases:
+ * - @p policy names no policy.
+ * - @p policy takes a node set, and @p nodes has no value, is empty, or names a node that is not a
+ *   permitted CPU-bearing node.
+ * - @p policy takes no node set, and @p nodes has a value.
+ * @throw std::system_error if NUMA memory policy discovery fails.
+ */
+void check_node_set(segment_layout_policy_type policy, std::optional<cpu_set> const& nodes);
+
+/**
  * @brief Return the arrangement @p policy divides a mapping of @p segment_bytes into.
  *
  * @param[in] policy Policy whose arrangement to build.
  * @param[in] segment_bytes Requested size of the whole mapping, including its header.
+ * @param[in] nodes NUMA nodes to place the mapping on. Required by a policy that takes a node set
+ * and must be absent for every other policy.
  * @throw std::runtime_error if the machine cannot support it or @p segment_bytes cannot hold it.
- * @throw std::invalid_argument if @p policy names no policy.
- * @throw std::system_error if NUMA memory policy discovery fails for the bound policy.
+ * @throw std::invalid_argument if @p policy names no policy or @p nodes does not suit it, as in
+ * @ref check_node_set.
+ * @throw std::system_error if NUMA memory policy discovery fails for a bound policy.
  */
-[[nodiscard]] segment_layout plan_segment_layout(segment_layout_policy_type policy,
-                                                 std::size_t segment_bytes);
+[[nodiscard]] segment_layout plan_segment_layout(
+  segment_layout_policy_type policy,
+  std::size_t segment_bytes,
+  std::optional<cpu_set> const& nodes = std::nullopt);
 
 namespace detail {
 
@@ -164,6 +213,26 @@ using node_distance = int (*)(int, int);
                                                std::span<int const> arena_nodes,
                                                std::size_t row_count,
                                                node_distance distance);
+
+/**
+ * @brief Check that @p nodes is a non-empty subset of @p permitted_nodes.
+ *
+ * @throw std::invalid_argument if @p nodes is empty or names a node outside @p permitted_nodes.
+ */
+void check_bound_node_set(cpu_set const& nodes, cpu_set const& permitted_nodes);
+
+/**
+ * @brief Plan one arena bound to @p nodes, independently of host discovery.
+ *
+ * @param[in] segment_bytes Size of the complete mapping, including its header.
+ * @param[in] nodes NUMA nodes to bind the arena to.
+ * @param[in] permitted_nodes Nodes the caller may bind memory to.
+ * @throw std::invalid_argument as @ref check_bound_node_set.
+ * @throw std::runtime_error if @p segment_bytes cannot hold the header and a page.
+ */
+[[nodiscard]] segment_layout plan_single_bound_arena(std::size_t segment_bytes,
+                                                     cpu_set const& nodes,
+                                                     cpu_set const& permitted_nodes);
 
 }  // namespace detail
 

@@ -38,7 +38,6 @@
 #include <gqe/rpc/serialization/uuid.hpp>
 #include <gqe/rpc/task_migration.hpp>
 #include <gqe/utility/error.hpp>
-#include <gqe/utility/fault_injection.hpp>
 #include <gqe/utility/logger.hpp>
 #include <gqe/utility/serialization.hpp>
 #include <gqe/utility/uuid.hpp>
@@ -61,7 +60,6 @@
 #include <future>
 #include <optional>
 #include <stdexcept>
-#include <thread>
 #include <type_traits>
 #include <unordered_set>
 #include <variant>
@@ -95,12 +93,11 @@ struct table_name_collector : public physical::relation_visitor {
  *
  * A rank confirms by returning a response, successful or not. A transport failure, such as an
  * expired deadline or a cancelled RPC, confirms nothing, and the rank may still be executing the
- * plan after the error is reported. The node manager therefore terminates the group before it
- * reports the error, see @ref node_manager::fail_group_unconfirmed.
+ * plan after the error is reported.
  */
-class unconfirmed_completion_error : public task_manager_group_failed_error {
+class unconfirmed_completion_error : public std::runtime_error {
  public:
-  using task_manager_group_failed_error::task_manager_group_failed_error;
+  using std::runtime_error::runtime_error;
 };
 
 /**
@@ -196,7 +193,7 @@ node_manager::node_manager(configuration config, std::shared_ptr<log_drain> drai
   if (!_log_drain) { throw std::invalid_argument("Node manager log drain cannot be null"); }
   if (_config.task_manager_base_port == 0) { _config.task_manager_base_port = _config.port + 1000; }
 
-  _ctx     = std::make_unique<context>(_config.opt_params, _config.shmem_policy);
+  _ctx = std::make_unique<context>(_config.opt_params, _config.shmem_policy, _config.shmem_nodes);
   _catalog = std::make_unique<gqe::catalog>(_ctx.get());
 
   // Always-present system tables that expose statistics to SQL clients; populated lazily on read.
@@ -223,10 +220,8 @@ exit_code::value node_manager::serve()
     code = exit_code::failure;
   }
   if (auto const cause = _teardown.cause()) {
-    GQE_LOG_CRITICAL("Node manager stopped because {}: {}",
-                     teardown_reason_description(_teardown.reason().value()),
-                     *cause);
-    return _teardown.exit_status();
+    GQE_LOG_CRITICAL("Node manager stopped because the shared memory is unrecoverable: {}", *cause);
+    return exit_code::shared_memory_unrecoverable;
   }
   return code;
 }
@@ -248,10 +243,8 @@ arrow::Status node_manager::serve_impl()
   GQE_LOG_INFO("Log server listening on {}", _log_address);
 
   {
-    auto group = bring_up_group(std::stop_token{});
-    // No group means node teardown began, for example because every start attempt failed.
-    if (!group) { _teardown.throw_error(); }
-    install_group(std::move(group));
+    std::scoped_lock guard(_task_manager_mutex);
+    launch_task_managers_unsafe();
   }
 
   // Create the Flight service with execution callbacks.
@@ -340,16 +333,14 @@ void node_manager::shutdown()
   }
 
   {
-    std::shared_ptr<task_manager_group> group;
-    {
-      std::scoped_lock guard(_task_manager_mutex);
-      group = std::move(_group);
-    }
-    if (group) {
-      GQE_LOG_INFO("Terminating task managers");
-      group->terminate(task_manager_shutdown_timeout);
-      GQE_LOG_INFO("All task managers terminated");
-    }
+    std::scoped_lock guard(_task_manager_mutex);
+
+    // Close gRPC channels so task managers can drain quickly.
+    _task_manager_channels.clear();
+
+    GQE_LOG_INFO("Terminating task managers");
+    _task_manager_processes.terminate_all(task_manager_shutdown_timeout);
+    GQE_LOG_INFO("All task managers terminated");
   }
 
   if (_log_server) {
@@ -371,36 +362,9 @@ void node_manager::cancel_in_flight_rpcs()
   }
 }
 
-void node_manager::register_in_flight_rpc(grpc::ClientContext& ctx, [[maybe_unused]] int rank)
-{
-#ifdef GQE_ENABLE_FAULT_INJECTION
-  // Test-only: hold the handler here, so that a test can have the server stop before this RPC is
-  // registered. The trigger file lists the rank and the pause in seconds.
-  if (auto const trigger = utility::fault_injection::find_trigger(
-        "GQE_TEST_PAUSE_BEFORE_RPC_REGISTRATION_FILE", rank)) {
-    std::this_thread::sleep_for(trigger->delay);
-  }
-#endif
-  std::scoped_lock guard(_in_flight_mutex);
-  // Teardown can begin before the monitor thread reaches `stop_flight_server`, for example while it
-  // brings up a group, so the server can still be serving when it has begun. `has_begun` is a
-  // lock-free atomic read, and nothing that holds `_in_flight_mutex` begins teardown.
-  if (_teardown.has_begun() || _is_server_stopping.load()) {
-    ctx.TryCancel();
-    return;
-  }
-  _in_flight_rpcs.push_back(&ctx);
-}
-
 arrow::Status node_manager::stop_flight_server()
 {
   std::scoped_lock guard(_server_mutex);
-  {
-    std::scoped_lock in_flight_guard(_in_flight_mutex);
-    _is_server_stopping.store(true);
-  }
-  // Operations that wait for a group notice that the server is stopping.
-  _group_cv.notify_all();
   cancel_in_flight_rpcs();
   if (!_server_initialized) { return arrow::Status::OK(); }
   return _service->Shutdown();
@@ -410,217 +374,137 @@ arrow::Status node_manager::stop_flight_server()
 // Task manager subprocess management
 // ============================================================================
 
-std::shared_ptr<task_manager_group> node_manager::start_group()
+void node_manager::launch_task_managers_unsafe()
 {
-  auto group = std::make_shared<task_manager_group>(
-    _next_generation++,
-    spawn_task_managers(
-      _config.task_manager_binary, _config.task_manager_base_port, _config.num_gpus, _log_address));
-  GQE_LOG_INFO("Bootstrapping task manager group {}", group->generation());
+  // Assert empty rather than silently terminating existing child processes
+  // via move-assignment on process_group.
+  GQE_EXPECTS(_task_manager_processes.size() == 0,
+              "Cannot launch task managers while existing processes are still active");
+  auto spawned = spawn_task_managers(
+    _config.task_manager_binary, _config.task_manager_base_port, _config.num_gpus, _log_address);
+  _task_manager_processes = std::move(spawned.processes);
+  _task_manager_channels  = std::move(spawned.channels);
 
-  try {
-    bootstrap_nvshmem(group->channels());
-  } catch (...) {
-    // The ranks that did not fail are stuck in the NVSHMEM collective, and do not react to SIGTERM
-    // until it ends, so a graceful stop would only add the grace period to every failed attempt.
-    // A group that never served an operation has nothing to save.
-    group->terminate(std::chrono::seconds(0));
-    throw;
-  }
-  group->mark_ready();
-  return group;
+  bootstrap_nvshmem(_task_manager_channels);
 }
 
-std::shared_ptr<task_manager_group> node_manager::bring_up_group(std::stop_token const& token)
+void node_manager::restart_task_managers()
 {
-  constexpr int max_attempts = 3;
-  auto backoff               = std::chrono::seconds(1);
-  std::string last_error;
+  GQE_LOG_WARN("Restarting all task managers");
 
-  for (int attempt = 1; attempt <= max_attempts; ++attempt) {
-    // A task manager that poisoned the segment may have died right after. Starting task managers
-    // on a segment that is no longer trusted would be pointless.
-    if (_teardown.begin_if_poisoned("detected before starting task managers") ||
-        token.stop_requested()) {
-      return nullptr;
-    }
-    try {
-      return start_group();
-    } catch (std::exception const& e) {
-      last_error = e.what();
-    } catch (...) {
-      last_error = "unknown error";
-    }
-    GQE_LOG_ERROR("Starting the task managers failed (attempt {} of {}): {}",
-                  attempt,
-                  max_attempts,
-                  last_error);
-    if (attempt < max_attempts) {
-      _teardown.wait(token, backoff);
-      backoff *= 2;
-    }
-  }
+  _task_manager_processes.terminate_all();
 
-  _teardown.begin(teardown_reason::task_managers_unavailable,
-                  std::format("the task managers failed to start after {} attempts, last error: {}",
-                              max_attempts,
-                              last_error));
-  return nullptr;
+  launch_task_managers_unsafe();
 }
 
-void node_manager::install_group(std::shared_ptr<task_manager_group> group)
-{
-  std::shared_ptr<task_manager_group> previous;
-  {
-    std::scoped_lock guard(_task_manager_mutex);
-    previous = std::exchange(_group, std::move(group));
-  }
-  _group_cv.notify_all();
-  // `previous` is released here, outside the lock. Operations that still hold it keep it alive.
-}
-
-void node_manager::restart_after_rank_fatal(task_manager_group& group, std::string message)
+void node_manager::restart_after_rank_fatal(std::string message)
 {
   _teardown.throw_if_poisoned(message);
-  // The monitor thread replaces the group. Replacing it here would hold the caller's
-  // _execute_mutex for the whole restart.
-  group.mark_failed();
-  throw task_manager_group_failed_error(std::format(
-    "A task manager reported a fatal error, and the task managers are being restarted: {}",
-    message));
-}
-
-void node_manager::fail_group_unconfirmed(task_manager_group& group, std::string const& error)
-{
-  GQE_LOG_ERROR(
-    "An operation did not finish on every task manager of group {}. Terminating the group, "
-    "because a rank that did not confirm may still be running it: {}",
-    group.generation(),
-    error);
-  // Done before the caller releases _execute_mutex. Otherwise the next operation could meet a rank
-  // that is still running this one, or appends of this one could race a recovery of its table. The
-  // monitor thread starts the replacement.
-  //
-  // The ranks get no grace period: a rank that is stalled or still running the operation would use
-  // it to finish the operation, and publish what the node manager has just given up on. Killing a
-  // rank is safe for the shared memory, because a kill cannot write to the segment, and a lock it
-  // held is reported as unrecoverable, see shared_memory_unrecoverable_error.
-  group.terminate(std::chrono::seconds(0));
-  throw unconfirmed_completion_error(std::format(
-    "The task managers failed during this operation and are being restarted (group {}): {}",
-    group.generation(),
-    error));
-}
-
-void node_manager::stop_for_teardown()
-{
-  // Teardown runs here rather than on the Flight SQL handler thread that began it, because
-  // Shutdown() waits for every in-progress handler to return. serve() then calls shutdown(), which
-  // terminates the task managers instead of restarting them.
-  //
-  // A handler can still be waiting for a task manager, for example for a rank blocked in a
-  // collective with a rank that reported node_fatal, which the handler reads only later.
-  // Shutdown() would wait for that RPC's deadline (query_timeout), and a deadline passed to
-  // Shutdown() would not help, because Arrow still waits for running handlers. Cancelling the RPCs
-  // makes the handler return. A handler that waits for a group notices that the server is stopping
-  // or that teardown began.
-  GQE_LOG_CRITICAL("Node manager: stopping the Flight SQL server for node teardown");
-  auto status = stop_flight_server();
-  if (status.ok()) { return; }
-
-  // serve() would never return, so finish the teardown here instead.
-  int const exit_status = _teardown.exit_status();
-  GQE_LOG_CRITICAL(
-    "Flight SQL server shutdown for node teardown failed: {}. Terminating task managers, removing "
-    "the shared memory, and exiting with status {}",
-    status.ToString(),
-    exit_status);
   {
-    std::shared_ptr<task_manager_group> group;
-    {
-      std::scoped_lock guard(_task_manager_mutex);
-      group = _group;
-    }
-    if (group) { group->terminate(); }
-  }
-  boost::interprocess::shared_memory_object::remove(shared_memory_name);
-  std::_Exit(exit_status);
-}
-
-void node_manager::supervise_task_managers(std::stop_token const& token)
-{
-  std::shared_ptr<task_manager_group> group;
-  {
+    // The monitor thread restarts the task managers, and dispatch rejects new operations until the
+    // restart succeeds. Restarting here would hold the caller's _execute_mutex for the whole
+    // restart, so other operations would wait for it instead of being rejected.
     std::scoped_lock guard(_task_manager_mutex);
-    group = _group;
+    _is_task_manager_restart_pending = true;
   }
-
-  if (group && group->is_ready()) {
-    auto const status = group->try_wait_any();
-    if (!status) { return; }
-    switch (status->kind) {
-      case exit_kind::exited:
-        GQE_LOG_ERROR("Task manager rank {} (pid {}) exited with status {}",
-                      status->rank,
-                      status->pid,
-                      status->code);
-        break;
-      case exit_kind::signaled:
-        GQE_LOG_ERROR("Task manager rank {} (pid {}) killed by signal {}",
-                      status->rank,
-                      status->pid,
-                      status->code);
-        break;
-    }
-    group->mark_failed();
-    // The operation that was running on the group cannot complete.
-    cancel_in_flight_rpcs();
-  }
-
-  // The group failed: a rank exited, a rank reported a rank-fatal error, or no group was ever
-  // installed. Replace it. Dispatch waits for the replacement.
-  if (group) {
-    GQE_LOG_WARN("Restarting all task managers (group {} failed)", group->generation());
-    group->terminate();
-  }
-  if (auto replacement = bring_up_group(token)) { install_group(std::move(replacement)); }
+  throw std::runtime_error(message);
 }
 
 void node_manager::monitor_task_managers(std::stop_token token)
 {
-  // An exception escaping this thread calls `std::terminate`, so nothing is allowed to escape. A
-  // failed start is retried inside bring_up_group, and a group that could not be started tears the
-  // node down.
+  // A failed restart is retried on the next poll, because an exception escaping this thread calls
+  // `std::terminate`. `_is_task_manager_restart_pending` drives the retry. The group left behind by
+  // a failed bootstrap may still be alive, so `try_wait_any` would never report it. The flag also
+  // carries restarts requested by `restart_after_rank_fatal()`.
   while (!token.stop_requested()) {
-    // Catches poisoning recorded in the segment between operations, by any process, and teardown
-    // that began elsewhere, including because no group could be started.
+    // Catches poisoning recorded in the segment between operations, by any process.
     if (_teardown.begin_if_poisoned("detected by the monitor")) {
-      stop_for_teardown();
+      // Teardown runs here rather than on the Flight SQL handler thread that began it, because
+      // Shutdown() waits for every in-progress handler to return. serve() then calls shutdown(),
+      // which terminates the task managers instead of restarting them.
+      //
+      // A handler can still be waiting for a task manager, for example for a rank blocked in a
+      // collective with a rank that reported node_fatal, which the handler reads only later.
+      // Shutdown() would wait for that RPC's deadline (query_timeout), and a deadline passed to
+      // Shutdown() would not help, because Arrow still waits for running handlers. Cancelling the
+      // RPCs makes the handler return. Because the poisoned flag is set, its operation fails with
+      // the teardown error, and the task managers are not restarted.
+      GQE_LOG_CRITICAL("Node manager: stopping the Flight SQL server for node teardown");
+      auto status = stop_flight_server();
+      if (!status.ok()) {
+        // serve() would never return, so finish the teardown here instead.
+        int const exit_status = exit_code::shared_memory_unrecoverable;
+        GQE_LOG_CRITICAL(
+          "Flight SQL server shutdown for node teardown failed: {}. Terminating task managers, "
+          "removing the shared memory, and exiting with status {}",
+          status.ToString(),
+          exit_status);
+        {
+          std::scoped_lock guard(_task_manager_mutex);
+          _task_manager_processes.terminate_all();
+        }
+        boost::interprocess::shared_memory_object::remove(shared_memory_name);
+        std::_Exit(exit_status);
+      }
       return;
     }
     try {
-      supervise_task_managers(token);
+      std::scoped_lock guard(_task_manager_mutex);
+      if (!_is_task_manager_restart_pending) {
+        auto status = _task_manager_processes.try_wait_any();
+        if (status) {
+          switch (status->kind) {
+            case exit_kind::exited:
+              GQE_LOG_ERROR("Task manager rank {} (pid {}) exited with status {}",
+                            status->rank,
+                            status->pid,
+                            status->code);
+              break;
+            case exit_kind::signaled:
+              GQE_LOG_ERROR("Task manager rank {} (pid {}) killed by signal {}",
+                            status->rank,
+                            status->pid,
+                            status->code);
+              break;
+          }
+
+          cancel_in_flight_rpcs();
+          _is_task_manager_restart_pending = true;
+        }
+      }
+
+      // A task manager that poisoned the segment may have died right after. Restarting, or retrying
+      // a failed restart, would bring up task managers on a segment that is no longer trusted.
+      if (_is_task_manager_restart_pending &&
+          !_teardown.begin_if_poisoned("detected before restarting task managers")) {
+        restart_task_managers();
+        _is_task_manager_restart_pending = false;
+      }
     } catch (std::exception const& e) {
-      GQE_LOG_ERROR("Failed to supervise the task managers, retrying: {}", e.what());
+      GQE_LOG_ERROR("Failed to restart task managers, retrying: {}", e.what());
     } catch (...) {
-      GQE_LOG_ERROR("Failed to supervise the task managers with an unknown error, retrying");
+      GQE_LOG_ERROR("Failed to restart task managers with an unknown error, retrying");
     }
     _teardown.wait(token, std::chrono::seconds(1));
   }
 }
 
-std::shared_ptr<task_manager_group> node_manager::acquire_ready_group()
+std::vector<std::shared_ptr<grpc::Channel>> node_manager::snapshot_task_manager_channels()
 {
-  std::unique_lock lock(_task_manager_mutex);
-  while (true) {
-    // Teardown and server stop are not signalled to this wait, so poll for them.
-    _teardown.throw_if_begun();
-    if (_is_server_stopping.load()) {
-      throw std::runtime_error("The node manager is shutting down");
-    }
-    if (_group && _group->is_ready()) { return _group; }
-    _group_cv.wait_for(lock, std::chrono::milliseconds(500));
-  }
+  auto const reject = [] {
+    throw std::runtime_error(
+      "Task managers are restarting after a failure; retry the operation once they are back");
+  };
+
+  // Check before taking the lock. A restart attempt holds `_task_manager_mutex` for its whole
+  // duration, which can be minutes, and a query must not wait for it to fail.
+  if (_is_task_manager_restart_pending.load()) { reject(); }
+
+  // Snapshot under the lock so that a concurrent restart does not mutate the vector while the
+  // caller iterates over it. Check again, because a restart may have begun after the check above.
+  std::scoped_lock guard(_task_manager_mutex);
+  if (_is_task_manager_restart_pending.load()) { reject(); }
+  return _task_manager_channels;
 }
 
 // ============================================================================
@@ -651,9 +535,7 @@ node_manager::execution_result node_manager::execute_on_task_managers(
     *table_catalog.Add() = rpc::serialize_storage_descriptor(_catalog->storage_descriptor(name));
   }
 
-  // The group stays alive for the whole operation, also if it fails and is replaced meanwhile.
-  auto const group     = acquire_ready_group();
-  auto const& channels = group->channels();
+  auto const channels = snapshot_task_manager_channels();
 
   struct in_flight_rpc {
     grpc::ClientContext ctx;
@@ -703,7 +585,10 @@ node_manager::execution_result node_manager::execute_on_task_managers(
     for (std::size_t i = 0; i < channels.size(); ++i) {
       rpcs[i].ctx.set_deadline(std::chrono::system_clock::now() + _config.query_timeout);
 
-      register_in_flight_rpc(rpcs[i].ctx, static_cast<int>(i));
+      {
+        std::scoped_lock guard(_in_flight_mutex);
+        _in_flight_rpcs.push_back(&rpcs[i].ctx);
+      }
 
       rpcs[i].future = std::async(std::launch::async, [&, i]() {
         proto::ExecutePlanRequest request;
@@ -768,23 +653,20 @@ node_manager::execution_result node_manager::execute_on_task_managers(
     }
   } catch (std::exception const& error) {
     // A rank whose response was not collected may still be executing the plan.
-    if (num_confirmed < num_dispatched) { fail_group_unconfirmed(*group, error.what()); }
+    if (num_confirmed < num_dispatched) { throw unconfirmed_completion_error(error.what()); }
     throw;
   }
 
-  if (!node_fatal_error.empty()) {
-    _teardown.begin_and_throw(teardown_reason::shared_memory_unrecoverable,
-                              std::move(node_fatal_error));
-  }
+  if (!node_fatal_error.empty()) { throw _teardown.begin(std::move(node_fatal_error)); }
 
-  if (!rank_fatal_error.empty()) { restart_after_rank_fatal(*group, std::move(rank_fatal_error)); }
+  if (!rank_fatal_error.empty()) { restart_after_rank_fatal(std::move(rank_fatal_error)); }
 
   // A rank may have poisoned the segment and then been cancelled. The flag in the segment still
   // records it.
   _teardown.throw_if_poisoned("node manager");
 
   if (!first_error.empty()) {
-    if (num_confirmed < num_dispatched) { fail_group_unconfirmed(*group, first_error); }
+    if (num_confirmed < num_dispatched) { throw unconfirmed_completion_error(first_error); }
     throw std::runtime_error(first_error);
   }
 
@@ -831,24 +713,19 @@ void node_manager::refresh_stats_tables_if_stale(
   *request.mutable_query_id() = rpc::serialize_uuid(utility::uuid::generate());
   request.set_epoch(current_version);
 
-  auto const table_stats_name  = std::string{table_stats_table_name};
-  auto const column_stats_name = std::string{column_stats_table_name};
+  for (auto const& [name, project] :
+       {std::pair{table_stats_table_name, &project_table_stats},
+        std::pair{column_stats_table_name, &project_column_stats},
+        std::pair{unit_stats_table_name, &project_unit_stats},
+        std::pair{unit_candidate_stats_table_name, &project_unit_candidate_stats}}) {
+    auto* write = request.add_writes();
+    write->set_table_name(std::string{name});
+    write->set_arrow_ipc(serialize_record_batch_to_ipc(*project(*_catalog)));
+    *request.add_table_catalog() =
+      rpc::serialize_storage_descriptor(_catalog->storage_descriptor(std::string{name}));
+  }
 
-  auto* table_write = request.add_writes();
-  table_write->set_table_name(table_stats_name);
-  table_write->set_arrow_ipc(serialize_record_batch_to_ipc(*project_table_stats(*_catalog)));
-
-  auto* column_write = request.add_writes();
-  column_write->set_table_name(column_stats_name);
-  column_write->set_arrow_ipc(serialize_record_batch_to_ipc(*project_column_stats(*_catalog)));
-
-  *request.add_table_catalog() =
-    rpc::serialize_storage_descriptor(_catalog->storage_descriptor(table_stats_name));
-  *request.add_table_catalog() =
-    rpc::serialize_storage_descriptor(_catalog->storage_descriptor(column_stats_name));
-
-  auto const group     = acquire_ready_group();
-  auto const& channels = group->channels();
+  auto const channels = snapshot_task_manager_channels();
   if (channels.empty()) {
     _materialized_stats_version = current_version;
     return;
@@ -866,7 +743,10 @@ void node_manager::refresh_stats_tables_if_stale(
   };
   in_flight_rpc rpc;
   rpc.ctx.set_deadline(std::chrono::system_clock::now() + _config.query_timeout);
-  register_in_flight_rpc(rpc.ctx, 0);
+  {
+    std::scoped_lock guard(_in_flight_mutex);
+    _in_flight_rpcs.push_back(&rpc.ctx);
+  }
   rpc.future = std::async(std::launch::async, [&]() {
     task_manager_client client(channels[0], 0);
     return client.refresh_stats(rpc.ctx, request);
@@ -880,13 +760,10 @@ void node_manager::refresh_stats_tables_if_stale(
   }
   switch (result.outcome) {
     case rank_outcome::success: break;
-    case rank_outcome::node_fatal:
-      _teardown.begin_and_throw(teardown_reason::shared_memory_unrecoverable,
-                                std::move(result.message));
-    case rank_outcome::rank_fatal: restart_after_rank_fatal(*group, std::move(result.message));
-    // Rank 0 may still be writing the statistics tables after a transport failure.
-    case rank_outcome::transport_failure: fail_group_unconfirmed(*group, result.message);
-    case rank_outcome::error: throw std::runtime_error(result.message);
+    case rank_outcome::node_fatal: throw _teardown.begin(std::move(result.message));
+    case rank_outcome::rank_fatal: restart_after_rank_fatal(std::move(result.message));
+    case rank_outcome::error:
+    case rank_outcome::transport_failure: throw std::runtime_error(std::move(result.message));
   }
 
   _materialized_stats_version = current_version;

@@ -130,31 +130,6 @@ void process_group::terminate_all(std::chrono::seconds timeout)
 // spawn_task_managers
 // ============================================================================
 
-namespace {
-
-/// Describe how a task manager that exited during startup terminated.
-std::string describe_startup_exit(exit_status const& exited)
-{
-  if (exited.kind == exit_kind::exited) {
-    return std::format("exited with status {}", exited.code);
-  }
-  return std::format("was killed by signal {} ({})", exited.code, strsignal(exited.code));
-}
-
-/// Fail the start attempt if any task manager has exited, including one that has answered already.
-void throw_if_exited(process_group& processes)
-{
-  if (auto const exited = processes.try_wait_any()) {
-    throw std::runtime_error(
-      std::format("Task manager rank {} (pid {}) {} before the task managers were reachable",
-                  exited->rank,
-                  exited->pid,
-                  describe_startup_exit(*exited)));
-  }
-}
-
-}  // namespace
-
 spawn_result spawn_task_managers(std::string_view binary,
                                  int base_port,
                                  int num_ranks,
@@ -217,10 +192,6 @@ spawn_result spawn_task_managers(std::string_view binary,
         healthy = true;
         GQE_LOG_INFO("Task manager rank {} is reachable", rank);
       } else {
-        // A task manager that has exited never answers, so waiting would only delay the failure of
-        // this attempt by the rest of the polls. This notices a death of any rank, including one
-        // that has answered already.
-        throw_if_exited(result.processes);
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
       }
     }
@@ -228,10 +199,6 @@ spawn_result spawn_task_managers(std::string_view binary,
       throw std::runtime_error(std::format("Task manager rank {} failed to become healthy", rank));
     }
   }
-
-  // A rank can exit after it answered while a later rank answers on its first poll, so no failed
-  // health check made the loop above look.
-  throw_if_exited(result.processes);
 
   return result;
 }

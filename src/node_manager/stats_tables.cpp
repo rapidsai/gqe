@@ -23,10 +23,12 @@
 
 #include <arrow/api.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <format>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <variant>
 #include <vector>
 
@@ -37,24 +39,30 @@ namespace {
 cudf::data_type int64_type() { return cudf::data_type{cudf::type_id::INT64}; }
 cudf::data_type string_type() { return cudf::data_type{cudf::type_id::STRING}; }
 
-/// The seven fields of a `fixed_width_compression_statistics`, in declaration order. Appended to a
+/// The three fields of a `fixed_width_compression_statistics`, in declaration order. Appended to a
 /// schema with a prefix so the aggregate (no prefix), `offsets_`, and `chars_` blocks stay aligned.
 void append_compression_columns(std::vector<column_traits>& columns, std::string const& prefix)
 {
   columns.emplace_back(prefix + "num_compressed_row_groups", int64_type());
   columns.emplace_back(prefix + "compressed_size", int64_type());
   columns.emplace_back(prefix + "uncompressed_size", int64_type());
-  columns.emplace_back(prefix + "primary_compressed_size", int64_type());
-  columns.emplace_back(prefix + "secondary_compressed_size", int64_type());
-  columns.emplace_back(prefix + "num_primary_compressed_row_groups", int64_type());
-  columns.emplace_back(prefix + "num_secondary_compressed_row_groups", int64_type());
+}
+
+/// The columns that name a compression unit, shared by the unit and the candidate tables.
+void append_unit_identity_columns(std::vector<column_traits>& columns)
+{
+  columns.emplace_back("table_name", string_type());
+  columns.emplace_back("column_id", int64_type());
+  columns.emplace_back("column_name", string_type());
+  columns.emplace_back("part", string_type());
+  columns.emplace_back("row_group", int64_type());
 }
 
 }  // namespace
 
 bool is_stats_table(std::string_view name)
 {
-  return name == table_stats_table_name || name == column_stats_table_name;
+  return std::ranges::find(stats_table_names, name) != stats_table_names.end();
 }
 
 std::vector<column_traits> table_stats_schema()
@@ -66,8 +74,6 @@ std::vector<column_traits> table_stats_schema()
   columns.emplace_back("num_columns", int64_type());
   columns.emplace_back("compressed_size", int64_type());
   columns.emplace_back("uncompressed_size", int64_type());
-  columns.emplace_back("primary_compressed_size", int64_type());
-  columns.emplace_back("secondary_compressed_size", int64_type());
   return columns;
 }
 
@@ -87,16 +93,40 @@ std::vector<column_traits> column_stats_schema()
   return columns;
 }
 
+std::vector<column_traits> unit_stats_schema()
+{
+  std::vector<column_traits> columns;
+  append_unit_identity_columns(columns);
+  columns.emplace_back("element_type", string_type());
+  columns.emplace_back("format", string_type());
+  columns.emplace_back("backend", string_type());
+  columns.emplace_back("uncompressed_size", int64_type());
+  columns.emplace_back("compressed_size", int64_type());
+  return columns;
+}
+
+std::vector<column_traits> unit_candidate_stats_schema()
+{
+  std::vector<column_traits> columns;
+  append_unit_identity_columns(columns);
+  columns.emplace_back("format", string_type());
+  columns.emplace_back("backend", string_type());
+  columns.emplace_back("compressed_size", int64_type());
+  return columns;
+}
+
 void register_stats_tables(catalog& catalog)
 {
-  catalog.register_system_table(std::string{table_stats_table_name},
-                                table_stats_schema(),
-                                storage_kind::shared_segment_memory{},
-                                partitioning_schema_kind::none{});
-  catalog.register_system_table(std::string{column_stats_table_name},
-                                column_stats_schema(),
-                                storage_kind::shared_segment_memory{},
-                                partitioning_schema_kind::none{});
+  for (auto const& [name, schema] :
+       {std::pair{table_stats_table_name, table_stats_schema()},
+        std::pair{column_stats_table_name, column_stats_schema()},
+        std::pair{unit_stats_table_name, unit_stats_schema()},
+        std::pair{unit_candidate_stats_table_name, unit_candidate_stats_schema()}}) {
+    catalog.register_system_table(std::string{name},
+                                  schema,
+                                  storage_kind::shared_segment_memory{},
+                                  partitioning_schema_kind::none{});
+  }
 }
 
 // ============================================================================
@@ -157,6 +187,9 @@ std::string cudf_type_to_string(cudf::data_type type)
     case cudf::type_id::TIMESTAMP_MILLISECONDS: return "TIMESTAMP_MILLISECONDS";
     case cudf::type_id::TIMESTAMP_MICROSECONDS: return "TIMESTAMP_MICROSECONDS";
     case cudf::type_id::TIMESTAMP_NANOSECONDS: return "TIMESTAMP_NANOSECONDS";
+    case cudf::type_id::DECIMAL32: return "DECIMAL32";
+    case cudf::type_id::DECIMAL64: return "DECIMAL64";
+    case cudf::type_id::DECIMAL128: return "DECIMAL128";
     default: return std::format("type_id({})", static_cast<int>(type.id()));
   }
 }
@@ -221,29 +254,19 @@ struct string_column {
   }
 };
 
-/// The seven fields of a `fixed_width_compression_statistics`, as parallel nullable INT64 columns,
+/// The three fields of a `fixed_width_compression_statistics`, as parallel nullable INT64 columns,
 /// in the order produced by `append_compression_columns`.
 struct compression_block {
   int64_column num_compressed_row_groups;
   int64_column compressed_size;
   int64_column uncompressed_size;
-  int64_column primary_compressed_size;
-  int64_column secondary_compressed_size;
-  int64_column num_primary_compressed_row_groups;
-  int64_column num_secondary_compressed_row_groups;
 
-  /// Append all seven fields from a single buffer's statistics.
+  /// Append all three fields from a single buffer's statistics.
   void push(fixed_width_compression_statistics const& fixed)
   {
     num_compressed_row_groups.push(static_cast<std::int64_t>(fixed.num_compressed_row_groups));
     compressed_size.push(fixed.compressed_size);
     uncompressed_size.push(fixed.uncompressed_size);
-    primary_compressed_size.push(fixed.primary_compressed_size);
-    secondary_compressed_size.push(fixed.secondary_compressed_size);
-    num_primary_compressed_row_groups.push(
-      static_cast<std::int64_t>(fixed.num_primary_compressed_row_groups));
-    num_secondary_compressed_row_groups.push(
-      static_cast<std::int64_t>(fixed.num_secondary_compressed_row_groups));
   }
 
   /// Append the aggregate of a string column: sizes are summed across buffers; the row-group-count
@@ -254,10 +277,6 @@ struct compression_block {
     num_compressed_row_groups.push_null();
     compressed_size.push(summed.compressed_size);
     uncompressed_size.push(summed.uncompressed_size);
-    primary_compressed_size.push(summed.primary_compressed_size);
-    secondary_compressed_size.push(summed.secondary_compressed_size);
-    num_primary_compressed_row_groups.push_null();
-    num_secondary_compressed_row_groups.push_null();
   }
 
   /// Append a fully-null row (e.g. an offsets/chars block for a non-string column).
@@ -266,22 +285,44 @@ struct compression_block {
     num_compressed_row_groups.push_null();
     compressed_size.push_null();
     uncompressed_size.push_null();
-    primary_compressed_size.push_null();
-    secondary_compressed_size.push_null();
-    num_primary_compressed_row_groups.push_null();
-    num_secondary_compressed_row_groups.push_null();
   }
 
-  /// Finish into seven arrays, appended in schema order to @p out.
+  /// Finish into three arrays, appended in schema order to @p out.
   void finish_into(std::vector<std::shared_ptr<arrow::Array>>& out)
   {
     out.push_back(num_compressed_row_groups.finish());
     out.push_back(compressed_size.finish());
     out.push_back(uncompressed_size.finish());
-    out.push_back(primary_compressed_size.finish());
-    out.push_back(secondary_compressed_size.finish());
-    out.push_back(num_primary_compressed_row_groups.finish());
-    out.push_back(num_secondary_compressed_row_groups.finish());
+  }
+};
+
+/// The columns of `append_unit_identity_columns`.
+struct unit_identity_block {
+  string_column table_name;
+  int64_column column_id;
+  string_column column_name;
+  string_column part;
+  int64_column row_group;
+
+  void push(std::string const& table,
+            std::vector<std::string> const& column_names,
+            compression_unit_statistics const& unit)
+  {
+    table_name.push(table);
+    column_id.push(static_cast<std::int64_t>(unit.column_id));
+    column_name.push(unit.column_id < column_names.size() ? column_names[unit.column_id]
+                                                          : std::string{});
+    part.push(to_string(unit.part));
+    row_group.push(static_cast<std::int64_t>(unit.row_group));
+  }
+
+  void finish_into(std::vector<std::shared_ptr<arrow::Array>>& out)
+  {
+    out.push_back(table_name.finish());
+    out.push_back(column_id.finish());
+    out.push_back(column_name.finish());
+    out.push_back(part.finish());
+    out.push_back(row_group.finish());
   }
 };
 
@@ -312,23 +353,18 @@ std::shared_ptr<arrow::RecordBatch> project_table_stats(catalog const& catalog)
   int64_column num_columns;
   int64_column compressed_size;
   int64_column uncompressed_size;
-  int64_column primary_compressed_size;
-  int64_column secondary_compressed_size;
 
   auto const names = projected_table_names(catalog);
   for (auto const& name : names) {
     auto const stats = catalog.statistics(name)->statistics();
 
-    std::int64_t table_compressed = 0, table_uncompressed = 0, table_primary = 0,
-                 table_secondary = 0;
+    std::int64_t table_compressed = 0, table_uncompressed = 0;
     for (auto const& column : stats.column_stats) {
       bool is_string = false;
       fixed_width_compression_statistics const aggregate =
         fold_buffers(column.compression_stats, is_string);
       table_compressed += aggregate.compressed_size;
       table_uncompressed += aggregate.uncompressed_size;
-      table_primary += aggregate.primary_compressed_size;
-      table_secondary += aggregate.secondary_compressed_size;
     }
 
     table_name.push(name);
@@ -337,8 +373,6 @@ std::shared_ptr<arrow::RecordBatch> project_table_stats(catalog const& catalog)
     num_columns.push(static_cast<std::int64_t>(stats.num_columns));
     compressed_size.push(table_compressed);
     uncompressed_size.push(table_uncompressed);
-    primary_compressed_size.push(table_primary);
-    secondary_compressed_size.push(table_secondary);
   }
 
   std::vector<std::shared_ptr<arrow::Array>> arrays{table_name.finish(),
@@ -346,9 +380,7 @@ std::shared_ptr<arrow::RecordBatch> project_table_stats(catalog const& catalog)
                                                     num_row_groups.finish(),
                                                     num_columns.finish(),
                                                     compressed_size.finish(),
-                                                    uncompressed_size.finish(),
-                                                    primary_compressed_size.finish(),
-                                                    secondary_compressed_size.finish()};
+                                                    uncompressed_size.finish()};
   return arrow::RecordBatch::Make(
     arrow_schema_for(table_stats_schema()), static_cast<std::int64_t>(names.size()), arrays);
 }
@@ -401,6 +433,71 @@ std::shared_ptr<arrow::RecordBatch> project_column_stats(catalog const& catalog)
   chars.finish_into(arrays);
 
   return arrow::RecordBatch::Make(arrow_schema_for(column_stats_schema()), row_count, arrays);
+}
+
+std::shared_ptr<arrow::RecordBatch> project_unit_stats(catalog const& catalog)
+{
+  unit_identity_block identity;
+  string_column element_type;
+  string_column format;
+  string_column backend;
+  int64_column uncompressed_size;
+  int64_column compressed_size;
+
+  std::int64_t row_count = 0;
+  for (auto const& name : projected_table_names(catalog)) {
+    auto const& column_names = catalog.column_names(name);
+    auto const stats         = catalog.statistics(name)->statistics();
+    for (auto const& unit : stats.unit_stats) {
+      identity.push(name, column_names, unit);
+      element_type.push(cudf_type_to_string(cudf::data_type{unit.element_type}));
+      format.push(to_string(unit.format));
+      backend.push(unit.backend ? to_string(*unit.backend) : "none");
+      uncompressed_size.push(unit.uncompressed_size);
+      compressed_size.push(unit.compressed_size);
+      ++row_count;
+    }
+  }
+
+  std::vector<std::shared_ptr<arrow::Array>> arrays;
+  identity.finish_into(arrays);
+  arrays.push_back(element_type.finish());
+  arrays.push_back(format.finish());
+  arrays.push_back(backend.finish());
+  arrays.push_back(uncompressed_size.finish());
+  arrays.push_back(compressed_size.finish());
+  return arrow::RecordBatch::Make(arrow_schema_for(unit_stats_schema()), row_count, arrays);
+}
+
+std::shared_ptr<arrow::RecordBatch> project_unit_candidate_stats(catalog const& catalog)
+{
+  unit_identity_block identity;
+  string_column format;
+  string_column backend;
+  int64_column compressed_size;
+
+  std::int64_t row_count = 0;
+  for (auto const& name : projected_table_names(catalog)) {
+    auto const& column_names = catalog.column_names(name);
+    auto const stats         = catalog.statistics(name)->statistics();
+    for (auto const& unit : stats.unit_stats) {
+      for (auto const& candidate : unit.candidates) {
+        identity.push(name, column_names, unit);
+        format.push(to_string(candidate.format));
+        backend.push(to_string(candidate.backend));
+        compressed_size.push(candidate.compressed_size);
+        ++row_count;
+      }
+    }
+  }
+
+  std::vector<std::shared_ptr<arrow::Array>> arrays;
+  identity.finish_into(arrays);
+  arrays.push_back(format.finish());
+  arrays.push_back(backend.finish());
+  arrays.push_back(compressed_size.finish());
+  return arrow::RecordBatch::Make(
+    arrow_schema_for(unit_candidate_stats_schema()), row_count, arrays);
 }
 
 }  // namespace gqe::node_manager

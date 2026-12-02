@@ -124,9 +124,9 @@ class cancellable_task_trait {
 };
 
 /**
- * @brief Static task-graph adapter for `qep::stateless_transform_task`.
+ * @brief Static task-graph adapter for `qep::optional_transform_task`.
  *
- * Owns its own `qep::stateless_transform_task` instance (cloned by the builder) and runs its
+ * Owns its own `qep::optional_transform_task` instance (cloned by the builder) and runs its
  * `next(...)` once, emitting the result. `next` is N-ary over its pipelined inputs, so the adapter
  * horizontally concatenates every predecessor's `qep_state_result()` — in dependency order — into
  * the single `inputs` view it passes to `next`.
@@ -149,13 +149,13 @@ class cancellable_task_trait {
  *  - A predecessor emitted an empty container (it exited) -> the adapter skips the wrapped `next`
  *    and emits an empty container.
  */
-class stateless_transform_adapter_task : public task, public cancellable_task_trait {
+class optional_transform_adapter_task : public task, public cancellable_task_trait {
  public:
-  stateless_transform_adapter_task(context_reference ctx_ref,
-                                   int32_t task_id,
-                                   int32_t stage_id,
-                                   std::vector<std::shared_ptr<task>> dependencies,
-                                   std::unique_ptr<qep::stateless_transform_task> qep_task);
+  optional_transform_adapter_task(context_reference ctx_ref,
+                                  int32_t task_id,
+                                  int32_t stage_id,
+                                  std::vector<std::shared_ptr<task>> dependencies,
+                                  std::unique_ptr<qep::optional_transform_task> qep_task);
 
   void execute() override;
 
@@ -163,7 +163,7 @@ class stateless_transform_adapter_task : public task, public cancellable_task_tr
   void cancel() override;
 
  private:
-  std::unique_ptr<qep::stateless_transform_task> _qep_task;
+  std::unique_ptr<qep::optional_transform_task> _qep_task;
 };
 
 /**

@@ -21,6 +21,7 @@
 
 #include <gqe/query_context.hpp>
 #include <gqe/storage/in_memory.hpp>
+#include <gqe/storage/pruning.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
 #include <gqe/utility/logger.hpp>
@@ -62,7 +63,7 @@ cudf::column_view slice_column(const cudf::column_view& full_column,
 in_memory_read_task::in_memory_read_task(context_reference ctx_ref,
                                          int32_t task_id,
                                          int32_t stage_id,
-                                         std::vector<const row_group_interface*> row_groups,
+                                         std::unique_ptr<pruning_results_t> pruning_results,
                                          std::vector<cudf::size_type> column_indexes,
                                          std::vector<cudf::data_type> data_types,
                                          memory_kind::type memory_kind,
@@ -70,7 +71,7 @@ in_memory_read_task::in_memory_read_task(context_reference ctx_ref,
                                          std::vector<std::shared_ptr<task>> subquery_tasks,
                                          bool force_zero_copy_disable)
   : read_task_base(ctx_ref, task_id, stage_id, std::move(subquery_tasks)),
-    _row_groups(std::move(row_groups)),
+    _pruning_results(std::move(pruning_results)),
     _column_indexes(std::move(column_indexes)),
     _data_types(std::move(data_types)),
     _memory_kind(std::move(memory_kind)),
@@ -102,6 +103,9 @@ bool in_memory_read_task::is_zero_copy_possible(const pruning_results_t& pruning
     throw std::logic_error("There should be at least a single candidate partition");
   }
   auto& [row_group, pruning_result] = pruning_results.front();
+  GQE_EXPECTS(pruning_result.has_value(),
+              "in_memory_read_task: pruning result must be set after prune_row_groups",
+              std::logic_error);
   for (auto column_idx : _column_indexes) {
     auto layout = row_group->get_column(column_idx).layout();
     if (layout != column_layout::contiguous) {
@@ -112,7 +116,7 @@ bool in_memory_read_task::is_zero_copy_possible(const pruning_results_t& pruning
       return false;
     }
   }
-  auto num_partitions = pruning_result.consolidated_partitions().size();
+  auto num_partitions = pruning_result->consolidated_partitions().size();
   if (num_partitions > 1) {
     GQE_LOG_DEBUG(
       "Zero-copy read is not possible because there are multiple discontiguous "
@@ -160,11 +164,14 @@ void in_memory_read_task::emit_zero_copy_result(std::unique_ptr<pruning_results_
     throw std::logic_error("There must be a single row group with candidate partitions");
   }
   const auto& [row_group, pruning_result] = pruning_results->front();
+  GQE_EXPECTS(pruning_result.has_value(),
+              "in_memory_read_task: pruning result must be set after prune_row_groups",
+              std::logic_error);
 
-  if (pruning_result.consolidated_partitions().size() != 1) {
+  if (pruning_result->consolidated_partitions().size() != 1) {
     throw std::logic_error("There must be a single consolidated partition");
   }
-  const auto& partition = pruning_result.consolidated_partitions().front();
+  const auto& partition = pruning_result->consolidated_partitions().front();
 
   std::vector<cudf::column_view> columns;
   columns.reserve(_column_indexes.size());
@@ -208,15 +215,18 @@ void in_memory_read_task::emit_copied_result(std::unique_ptr<pruning_results_t> 
 
 void in_memory_read_task::execute()
 {
+  GQE_EXPECTS(_pruning_results,
+              "in_memory_read_task: no _pruning_results; execute() must be called at most once",
+              std::logic_error);
+
   prepare_dependencies();
+
   utility::nvtx_scoped_range in_memory_read_task_range("in_memory_read_task");
 
-  auto pruning_results =
-    detail::evaluate_in_memory_pruning(_row_groups,
-                                       _column_indexes,
-                                       _partial_filter,
-                                       get_query_context()->parameters.use_partition_pruning,
-                                       get_query_context()->parameters.zone_map_partition_size);
+  detail::prune_row_groups(*_pruning_results,
+                           _partial_filter,
+                           _column_indexes,
+                           get_query_context()->parameters.use_partition_pruning);
 
   if (_column_indexes.empty()) {
     // No columns projected (e.g. SELECT COUNT(*) FROM t). A 0-column table has
@@ -224,8 +234,8 @@ void in_memory_read_task::execute()
     // Using EMPTY avoids allocating ~1 byte/row (INT8 would); the public cudf::column
     // constructor is the supported way to size an EMPTY column with a zero-size data buffer.
     cudf::size_type total_rows = 0;
-    for (auto const& [rg, pr] : *pruning_results)
-      total_rows += pr.num_rows();
+    for (auto const& [rg, pr] : *_pruning_results)
+      total_rows += pr->num_rows();
     std::vector<std::unique_ptr<cudf::column>> phantom;
     phantom.push_back(std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::EMPTY},
                                                      total_rows,
@@ -233,12 +243,12 @@ void in_memory_read_task::execute()
                                                      rmm::device_buffer{},
                                                      0));
     emit_result(std::make_unique<cudf::table>(std::move(phantom)));
-  } else if (pruning_results->empty()) {
+  } else if (_pruning_results->empty()) {
     emit_empty_table();
-  } else if (is_zero_copy_possible(*pruning_results)) {
-    emit_zero_copy_result(std::move(pruning_results));
+  } else if (is_zero_copy_possible(*_pruning_results)) {
+    emit_zero_copy_result(std::move(_pruning_results));
   } else {
-    emit_copied_result(std::move(pruning_results));
+    emit_copied_result(std::move(_pruning_results));
   }
 
   GQE_LOG_DEBUG("Finishing read task");

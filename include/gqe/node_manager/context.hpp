@@ -53,9 +53,14 @@ struct context : public gqe::task_manager_context {
    *
    * @param params The optimization parameters.
    * @param policy Arrangement of the shared memory segment this context creates.
+   * @param shmem_nodes NUMA nodes to bind the segment to. Required by a policy that takes a node
+   * set and must be absent for every other policy. When the segment size is not given, it is
+   * derived from the free memory of these nodes rather than the memory of every permitted
+   * CPU-bearing node.
    */
-  explicit context(optimization_parameters params    = make_optimization_parameters(),
-                   segment_layout_policy_type policy = default_shmem_policy);
+  explicit context(optimization_parameters params            = make_optimization_parameters(),
+                   segment_layout_policy_type policy         = default_shmem_policy,
+                   std::optional<cpu_set> const& shmem_nodes = std::nullopt);
 
  private:
   /**

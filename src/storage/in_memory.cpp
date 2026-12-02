@@ -26,6 +26,7 @@
 #include <gqe/memory_resource/numa_memory_resource.hpp>
 #include <gqe/memory_resource/pinned_memory_resource.hpp>
 #include <gqe/memory_resource/system_memory_resource.hpp>
+#include <gqe/optimizer/compression_cost_model.hpp>
 #include <gqe/query_context.hpp>
 #include <gqe/storage/chunked_in_memory_writer.hpp>
 #include <gqe/storage/compression.hpp>
@@ -204,12 +205,34 @@ column_compression_statistics basic_contiguous_column<StorageHandle>::get_compre
   }
 
   fixed_width_compression_statistics fixed_width_stats;
-  fixed_width_stats.compressed_size           = get_column_size(column);
-  fixed_width_stats.uncompressed_size         = fixed_width_stats.compressed_size;
-  fixed_width_stats.primary_compressed_size   = fixed_width_stats.compressed_size;
-  fixed_width_stats.secondary_compressed_size = fixed_width_stats.uncompressed_size;
+  fixed_width_stats.compressed_size   = get_column_size(column);
+  fixed_width_stats.uncompressed_size = fixed_width_stats.compressed_size;
 
   return column_compression_statistics(fixed_width_stats);
+}
+
+template <class StorageHandle>
+std::vector<compression_unit_statistics> basic_contiguous_column<StorageHandle>::get_unit_stats()
+  const
+{
+  auto const& column = _storage_handle.get();
+  std::vector<compression_unit_statistics> units;
+  auto const add = [&](column_part part, cudf::type_id element_type, int64_t size) {
+    if (size == 0) { return; }
+    units.push_back({.part              = part,
+                     .element_type      = element_type,
+                     .uncompressed_size = size,
+                     .compressed_size   = size});
+  };
+  if (column.type().id() == cudf::type_id::STRING) {
+    auto const [chars_size, offsets_size] = get_string_column_size(column);
+    add(column_part::chars, cudf::type_id::INT8, chars_size);
+    // An empty string column may have no offsets child to read the type of.
+    if (offsets_size > 0) { add(column_part::offsets, column.child(0).type().id(), offsets_size); }
+  } else {
+    add(column_part::value, column.type().id(), get_column_size(column));
+  }
+  return units;
 }
 
 template <class StorageHandle>
@@ -262,6 +285,13 @@ column_compression_statistics basic_compressed_sliced_column<StorageHandle>::get
   const
 {
   return _storage_handle.get().get_compression_stats();
+}
+
+template <class StorageHandle>
+std::vector<compression_unit_statistics>
+basic_compressed_sliced_column<StorageHandle>::get_unit_stats() const
+{
+  return _storage_handle.get().get_unit_stats();
 }
 
 template <class StorageHandle>
@@ -340,6 +370,13 @@ basic_string_compressed_sliced_column<large_string_mode, StorageHandle>::get_com
 }
 
 template <bool large_string_mode, class StorageHandle>
+std::vector<compression_unit_statistics>
+basic_string_compressed_sliced_column<large_string_mode, StorageHandle>::get_unit_stats() const
+{
+  return _storage_handle.get().get_unit_stats();
+}
+
+template <bool large_string_mode, class StorageHandle>
 bool basic_string_compressed_sliced_column<large_string_mode, StorageHandle>::is_large_string()
   const
 {
@@ -413,14 +450,15 @@ template <class StorageHandle>
 std::unique_ptr<compressed_sliced_column_interface>
 basic_compressed_sliced_column<StorageHandle>::recompress_buffers(
   gqe::compression::configuration target_config,
-  memory_kind::type memory_kind,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr) const
 {
   // Only the local instantiation is ever called. The shared branch exists solely to compile.
   if constexpr (std::is_same_v<storage_type, compressed_sliced_column_storage<>>) {
-    return std::make_unique<compressed_sliced_column>(
-      _storage_handle.get().recompress(target_config, memory_kind, stream, mr));
+    return std::make_unique<compressed_sliced_column>(_storage_handle.get().recompress(
+      target_config, stream, storage_mr, compute_mr, host_compute_mr));
   } else {
     throw std::logic_error("recompress_buffers is only supported for local (non-shared) storage");
   }
@@ -430,15 +468,17 @@ template <bool large_string_mode, class StorageHandle>
 std::unique_ptr<compressed_sliced_column_interface>
 basic_string_compressed_sliced_column<large_string_mode, StorageHandle>::recompress_buffers(
   gqe::compression::configuration target_config,
-  memory_kind::type memory_kind,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr) const
 {
   // Only the local instantiation is ever called. The shared branch exists solely to compile.
   if constexpr (std::is_same_v<storage_type,
                                string_compressed_sliced_column_storage<large_string_mode>>) {
     return std::make_unique<string_compressed_sliced_column<large_string_mode>>(
-      _storage_handle.get().recompress(target_config, memory_kind, stream, mr));
+      _storage_handle.get().recompress(
+        target_config, stream, storage_mr, compute_mr, host_compute_mr));
   } else {
     throw std::logic_error("recompress_buffers is only supported for local (non-shared) storage");
   }
@@ -1333,43 +1373,64 @@ void serialize_in_memory_table_to_disk(in_memory_table_interface const& table,
   }
 }
 
-/// Compression configuration used to reconstruct columns on deserialize, from the active params.
-[[nodiscard]] gqe::compression::configuration make_compression_config(
-  optimization_parameters const& opt_params)
+/**
+ * @brief Add the compression statistics and the units of @p column, the column @p column_id of row
+ * group @p row_group, to @p statistics, with the candidates compression recorded in @p recorded.
+ *
+ * @tparam Column A column or a column storage, with `get_compression_stats()` and
+ * `get_unit_stats()`.
+ */
+template <class Column>
+void add_column_and_unit_statistics(table_statistics& statistics,
+                                    Column const& column,
+                                    size_t column_id,
+                                    size_t row_group,
+                                    compression::column_units& recorded)
 {
-  return gqe::compression::configuration{
-    .primary_compression_format            = opt_params.compression_format,
-    .secondary_compression_format          = opt_params.secondary_compression_format,
-    .compression_chunk_size                = opt_params.compression_chunk_size,
-    .compression_ratio_threshold           = opt_params.compression_ratio_threshold,
-    .secondary_compression_ratio_threshold = opt_params.secondary_compression_ratio_threshold,
-    .secondary_compression_multiplier_threshold =
-      opt_params.secondary_compression_multiplier_threshold,
-    .use_cpu_compression = opt_params.use_cpu_compression,
-    .compression_level   = opt_params.compression_level,
-    .decompress_backend  = opt_params.decompression_backend};
+  statistics.add_column_statistics(
+    {.column_id = column_id, .compression_stats = column.get_compression_stats()});
+  for (auto& unit : column.get_unit_stats()) {
+    unit.column_id  = column_id;
+    unit.row_group  = row_group;
+    unit.candidates = std::move(recorded.candidates.at(static_cast<size_t>(unit.part)));
+    statistics.unit_stats.push_back(std::move(unit));
+  }
 }
 
-/// Restore per-row-group statistics for the cost-based optimizer, mirroring the write task. Without
-/// them a deserialized table reports ~0 rows to the estimator, so join reordering mis-chooses the
-/// hash build side and can OOM. Call only on success, after the row groups are fully built.
+/**
+ * @brief Restore per-row-group statistics for the cost-based optimizer, mirroring the write task.
+ *
+ * Without them a deserialized table reports ~0 rows to the estimator, so join reordering
+ * mis-chooses the hash build side and can OOM. Call only on success, after the row groups are
+ * fully built.
+ *
+ * @param[in] row_groups Row groups to collect statistics from.
+ * @param[in] column_types Data types of the table's columns.
+ * @param[out] statistics Statistics manager to append the collected statistics to; no-op if
+ * nullptr.
+ */
 template <typename RowGroups>
 void restore_table_statistics(RowGroups const& row_groups,
                               std::vector<cudf::data_type> const& column_types,
                               table_statistics_manager* statistics)
 {
   if (statistics == nullptr) { return; }
+  size_t row_group = 0;
   for (auto const& built_row_group : row_groups) {
     table_statistics row_group_table_stats(built_row_group.size(), column_types);
     auto const built_num_columns = built_row_group.num_columns();
     for (int64_t column_idx = 0; column_idx < built_num_columns; ++column_idx) {
-      column_statistics const col_stats = {
-        .column_id         = static_cast<size_t>(column_idx),
-        .compression_stats = built_row_group.get_column(static_cast<cudf::size_type>(column_idx))
-                               .get_compression_stats()};
-      row_group_table_stats.add_column_statistics(col_stats);
+      // A snapshot keeps the stored formats only, so the units have no candidates.
+      compression::column_units no_candidates;
+      add_column_and_unit_statistics(
+        row_group_table_stats,
+        built_row_group.get_column(static_cast<cudf::size_type>(column_idx)),
+        static_cast<size_t>(column_idx),
+        row_group,
+        no_candidates);
     }
     statistics->append_table_statistics(row_group_table_stats);
+    ++row_group;
   }
 }
 
@@ -1378,7 +1439,9 @@ void restore_table_statistics(RowGroups const& row_groups,
 void in_memory_table::deserialize_table_from_disk(std::string const& table_serialized_data_root,
                                                   std::string const& table_name,
                                                   optimization_parameters const& opt_params,
-                                                  rmm::device_async_resource_ref mr,
+                                                  rmm::device_async_resource_ref storage_mr,
+                                                  rmm::device_async_resource_ref compute_mr,
+                                                  rmm::device_async_resource_ref host_compute_mr,
                                                   cuda::stream_ref stream,
                                                   table_statistics_manager* statistics)
 {
@@ -1388,7 +1451,7 @@ void in_memory_table::deserialize_table_from_disk(std::string const& table_seria
   // Source is usable: take the exclusive latch and replace the existing row groups.
   std::unique_lock latch_guard(_row_group_latch);
   for (auto& row_group : _row_groups) {
-    row_group.deallocate(stream, mr);
+    row_group.deallocate(stream, storage_mr);
   }
   _row_groups.clear();
 
@@ -1400,9 +1463,9 @@ void in_memory_table::deserialize_table_from_disk(std::string const& table_seria
   try {
     // One zone map per row-group directory (nullptr where none was serialized).
     row_group_zone_maps = deserialize_zone_maps_from_disk(
-      root, rg_dirs, table_name, opt_params.use_partition_pruning, stream, mr);
+      root, rg_dirs, table_name, opt_params.use_partition_pruning, stream, storage_mr);
 
-    auto const compression_config = make_compression_config(opt_params);
+    auto const compression_config = detail::make_compression_config(opt_params);
 
     for (size_t rg_loop_index = 0; rg_loop_index < rg_dirs.size(); ++rg_loop_index) {
       std::filesystem::path const& rg_path = rg_dirs[rg_loop_index];
@@ -1421,17 +1484,20 @@ void in_memory_table::deserialize_table_from_disk(std::string const& table_seria
           }
 
           columns.push_back(compressed_sliced_column::deserialize_from_disk(
-            bin, col_name, compression_config, stream, mr, _memory_kind));
+            bin, col_name, compression_config, stream, storage_mr, compute_mr, host_compute_mr));
         }
       } catch (...) {
         // Deallocate the columns already built for this row group before `columns` is unwound;
         // their destructors do not free the underlying device buffers.
         for (auto& col : columns) {
-          if (col) { col->deallocate(stream, mr); }
+          if (col) { col->deallocate(stream, storage_mr); }
         }
         throw;
       }
 
+      // The columns' copies into `storage_mr` may still be queued. Readers run on other streams, so
+      // they complete before the row group is published.
+      stream.sync();
       _row_groups.push_back(
         row_group(std::move(columns), std::move(row_group_zone_maps[rg_loop_index])));
     }
@@ -1439,11 +1505,11 @@ void in_memory_table::deserialize_table_from_disk(std::string const& table_seria
     // Free the partially built table: published row groups (columns + their zone map) and any zone
     // maps not yet moved into one.
     for (auto& row_group : _row_groups) {
-      row_group.deallocate(stream, mr);
+      row_group.deallocate(stream, storage_mr);
     }
     _row_groups.clear();
     for (auto& zone_map : row_group_zone_maps) {
-      if (zone_map) { zone_map->deallocate(stream, mr); }
+      if (zone_map) { zone_map->deallocate(stream, storage_mr); }
     }
 
     throw;
@@ -1634,9 +1700,10 @@ template <typename StorageT>
   shared_segment& segment,
   column_storage_handle const& primary_handle,
   gqe::compression::configuration const& compression_config,
-  memory_kind::type memory_kind,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr)
 {
   gqe::compression::configuration secondary_config = compression_config;
   secondary_config.primary_compression_format   = compression_config.secondary_compression_format;
@@ -1646,8 +1713,8 @@ template <typename StorageT>
     static_cast<StorageT*>(segment.get_address_from_handle(primary_handle.storage_handle));
   // Build the recompressed storage directly in the segment (never move a stack object into it,
   // which would leave the storage's boost offset_ptr members dangling).
-  auto* const secondary_ptr =
-    primary_ptr->recompress_into_segment(segment, secondary_config, memory_kind, stream, mr);
+  auto* const secondary_ptr = primary_ptr->recompress_into_segment(
+    segment, secondary_config, stream, storage_mr, compute_mr, host_compute_mr);
 
   column_storage_handle const secondary_handle(primary_handle.layout,
                                                segment.get_handle_from_address(secondary_ptr));
@@ -1666,7 +1733,7 @@ template <typename StorageT>
   // Free the loser. The wrapper's deallocate releases its buffers and destroys its storage object
   // in the segment.
   auto const loser_handle = keep_secondary ? primary_handle : secondary_handle;
-  make_shared_column_wrapper(segment, loser_handle)->deallocate(stream, mr);
+  make_shared_column_wrapper(segment, loser_handle)->deallocate(stream, storage_mr);
 
   return keep_secondary ? secondary_handle : primary_handle;
 }
@@ -1678,9 +1745,10 @@ template <typename StorageT>
   shared_segment& segment,
   column_storage_handle const& handle,
   gqe::compression::configuration const& compression_config,
-  memory_kind::type memory_kind,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr)
 {
   if (compression_config.secondary_compression_format == gqe::compression_format::none) {
     return handle;
@@ -1688,15 +1756,15 @@ template <typename StorageT>
   switch (handle.layout) {
     case column_layout::compressed_sliced:
       return recompress_shared_column_if_better<shared_compressed_sliced_column_storage>(
-        segment, handle, compression_config, memory_kind, stream, mr);
+        segment, handle, compression_config, stream, storage_mr, compute_mr, host_compute_mr);
     case column_layout::string_compressed_sliced:
       return recompress_shared_column_if_better<
         shared_string_compressed_sliced_column_storage<false>>(
-        segment, handle, compression_config, memory_kind, stream, mr);
+        segment, handle, compression_config, stream, storage_mr, compute_mr, host_compute_mr);
     case column_layout::large_string_compressed_sliced:
       return recompress_shared_column_if_better<
         shared_string_compressed_sliced_column_storage<true>>(
-        segment, handle, compression_config, memory_kind, stream, mr);
+        segment, handle, compression_config, stream, storage_mr, compute_mr, host_compute_mr);
     case column_layout::contiguous: return handle;
   }
   return handle;
@@ -1802,7 +1870,9 @@ void shared_in_memory_table::deserialize_table_from_disk(
   std::string const& table_serialized_data_root,
   std::string const& table_name,
   optimization_parameters const& opt_params,
-  rmm::device_async_resource_ref mr,
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr,
   cuda::stream_ref stream,
   table_statistics_manager* statistics)
 {
@@ -1818,7 +1888,7 @@ void shared_in_memory_table::deserialize_table_from_disk(
   auto const rg_dirs = sorted_row_group_directories(root);
 
   // Compression configuration used to reconstruct columns.
-  auto const compression_config = make_compression_config(opt_params);
+  auto const compression_config = detail::make_compression_config(opt_params);
 
   // Build every row group's columns and zone map in the segment. Track every constructed segment
   // storage so a partial failure frees them. Nothing is published until step 4, so the table is
@@ -1829,7 +1899,7 @@ void shared_in_memory_table::deserialize_table_from_disk(
   auto const cleanup_partial = [&]() noexcept {
     for (auto const handle : built_zone_maps) {
       try {
-        gqe::shared_zone_map(segment, handle).deallocate(stream, mr);
+        gqe::shared_zone_map(segment, handle).deallocate(stream, storage_mr);
       } catch (std::exception const& error) {
         record_if_shared_memory_unrecoverable(
           std::current_exception(), "shared_in_memory_table::deserialize_table_from_disk");
@@ -1839,7 +1909,7 @@ void shared_in_memory_table::deserialize_table_from_disk(
     }
     for (auto const& handle : built_columns) {
       try {
-        make_shared_column_wrapper(segment, handle)->deallocate(stream, mr);
+        make_shared_column_wrapper(segment, handle)->deallocate(stream, storage_mr);
       } catch (std::exception const& error) {
         record_if_shared_memory_unrecoverable(
           std::current_exception(), "shared_in_memory_table::deserialize_table_from_disk");
@@ -1868,14 +1938,19 @@ void shared_in_memory_table::deserialize_table_from_disk(
           throw std::invalid_argument("deserialize: missing binary file: " + bin.string());
         }
 
-        auto const built_column =
-          deserialize_column_into_segment(segment, alloc, bin, compression_config, stream, mr);
+        auto const built_column = deserialize_column_into_segment(
+          segment, alloc, bin, compression_config, stream, storage_mr, host_compute_mr);
 
         // Track the primary for failure cleanup before recompression, which may free and replace
         // it.
         built_columns.push_back(built_column.handle);
-        auto const column_handle = recompress_shared_column_if_secondary(
-          segment, built_column.handle, compression_config, get_memory_kind(), stream, mr);
+        auto const column_handle = recompress_shared_column_if_secondary(segment,
+                                                                         built_column.handle,
+                                                                         compression_config,
+                                                                         stream,
+                                                                         storage_mr,
+                                                                         compute_mr,
+                                                                         host_compute_mr);
 
         if (column_handle.storage_handle != built_column.handle.storage_handle) {
           // Recompression kept the secondary copy and already freed the primary, so track the
@@ -1894,7 +1969,7 @@ void shared_in_memory_table::deserialize_table_from_disk(
 
       auto const zm_dir = utility::serialized_row_group_zone_maps_root(root, rg_index);
       auto const zone_map_handle =
-        deserialize_zone_map_into_segment(segment, alloc, zm_dir, stream, mr);
+        deserialize_zone_map_into_segment(segment, alloc, zm_dir, stream, storage_mr);
       // A row group pruned at read time must have a zone map, so an absent one means the
       // snapshot is incomplete rather than simply zone-map-free.
       if (opt_params.use_partition_pruning && !zone_map_handle) {
@@ -1914,7 +1989,7 @@ void shared_in_memory_table::deserialize_table_from_disk(
     // here also frees the built-but-unpublished storages.
 
     stream.sync();
-    replace_all_row_groups(std::move(built), stream, mr);
+    replace_all_row_groups(std::move(built), stream, storage_mr);
     published = true;
     GQE_LOG_TRACE("deserialize shared: table='{}' published", table_name);
   } catch (...) {
@@ -1953,7 +2028,7 @@ cudf::size_type detail::checked_row_count(pruning_results_t const& pruning_resul
 {
   int64_t total_rows = 0;
   for (auto const& [/* row_group */ _, pruning_result] : pruning_results) {
-    auto const rows = static_cast<int64_t>(pruning_result.num_rows());
+    auto const rows = static_cast<int64_t>(pruning_result->num_rows());
     GQE_EXPECTS(
       rows >= 0 &&
         total_rows <= static_cast<int64_t>(std::numeric_limits<cudf::size_type>::max()) - rows,
@@ -1987,7 +2062,7 @@ std::unique_ptr<cudf::column> concatenating_output_column_builder::make_cudf_col
   std::vector<cudf::column_view> pruned_columns;
   pruned_columns.reserve(_pruning_results->size());
   for (auto& [row_group, pruning_result] : *_pruning_results) {
-    for (const auto& partition : pruning_result.consolidated_partitions()) {
+    for (const auto& partition : pruning_result->consolidated_partitions()) {
       auto& column = row_group->get_column(_column_idx);
       if (column.layout() != column_layout::contiguous) {
         throw std::logic_error("Use dedicated compressed_sliced_output_column_builder instead");
@@ -2028,7 +2103,7 @@ namespace {
                                                         pruning_results_t const& pruning_results,
                                                         cudf::size_type column_idx)
 {
-  auto const first_layout = pruning_results.front().first->get_column(column_idx).layout();
+  auto const first_layout = pruning_results.front().row_group->get_column(column_idx).layout();
   if (cudf_type != cudf::data_type(cudf::type_id::STRING) ||
       !detail::is_compressed_string_layout(first_layout)) {
     return first_layout;
@@ -2044,7 +2119,7 @@ namespace {
       get_column<string_compressed_sliced_column_interface>(row_group, column_idx);
     requires_large_offsets = requires_large_offsets || column.is_large_string();
 
-    for (auto partition_idx : pruning_result.partition_indexes()) {
+    for (auto partition_idx : pruning_result->partition_indexes()) {
       auto const partition_chars_size = column.get_char_partition_output_size(partition_idx);
       if (partition_chars_size > std::numeric_limits<size_t>::max() - selected_chars_size) {
         throw std::overflow_error(
@@ -2172,7 +2247,7 @@ cudf::size_type count_nulls(const pruning_results_t& pruning_results, cudf::size
 {
   cudf::size_type total_null_count = 0;
   for (const auto& [/* row_group */ _, pruning_result] : pruning_results) {
-    for (const auto& partition : pruning_result.consolidated_partitions()) {
+    for (const auto& partition : pruning_result->consolidated_partitions()) {
       total_null_count += partition.null_counts[column_idx];
     }
   }
@@ -2197,7 +2272,7 @@ void contiguous_output_column_builder<T>::submit_materialization_requests(
 {
   size_t num_copy_requests{0};
   for (const auto& [/* row_group */ _, pruning_result] : *_pruning_results) {
-    num_copy_requests += pruning_result.consolidated_partitions().size();
+    num_copy_requests += pruning_result->consolidated_partitions().size();
   }
   c_batch.reserve(c_batch.size() + num_copy_requests);
 
@@ -2207,7 +2282,7 @@ void contiguous_output_column_builder<T>::submit_materialization_requests(
     const T& column        = get_column<T>(row_group, _column_idx);
     const auto column_view = column.view();
     auto* source_ptr = reinterpret_cast<std::byte const*>(column_view.template data<std::byte>());
-    for (const auto& partition : pruning_result.consolidated_partitions()) {
+    for (const auto& partition : pruning_result->consolidated_partitions()) {
       const size_t size_in_bytes = (partition.end - partition.start) * cudf::size_of(_cudf_type);
       auto const* partition_source_ptr = source_ptr + partition.start * cudf::size_of(_cudf_type);
       c_batch.add(target_ptr, partition_source_ptr, size_in_bytes);
@@ -2237,7 +2312,7 @@ std::unique_ptr<cudf::column> contiguous_output_column_builder<T>::make_cudf_col
   for (const auto& [row_group, pruning_result] : *_pruning_results) {
     const T& column      = get_column<T>(row_group, _column_idx);
     const auto full_view = column.view();
-    for (const auto& partition : pruning_result.consolidated_partitions()) {
+    for (const auto& partition : pruning_result->consolidated_partitions()) {
       sliced_views.push_back(detail::slice_column(full_view,
                                                   partition.end - partition.start,
                                                   partition.start,
@@ -2272,14 +2347,14 @@ void compressed_sliced_output_column_builder::submit_materialization_requests(
   std::byte* target_ptr = reinterpret_cast<std::byte*>(_output_buffer.data());
   size_t target_ptr_offset{0};
   for (const auto& [row_group, pruning_result] : *_pruning_results) {
-    if (pruning_result.partition_size() <= 0) {
+    if (pruning_result->partition_size() <= 0) {
       throw std::invalid_argument(
         "Compressed-sliced materialization requires zone_map_partition_size > 0.");
     }
     const auto& column     = get_column<compressed_sliced_column_interface>(row_group, _column_idx);
     auto const data_buffer = column.data_buffer_view();
     auto const& compression_config = column.get_compression_config();
-    auto const& partition_indexes  = pruning_result.partition_indexes();
+    auto const& partition_indexes  = pruning_result->partition_indexes();
     auto* row_group_target_ptr     = target_ptr + target_ptr_offset;
 
     submit_buffer_materialization_requests(c_batch,
@@ -2293,7 +2368,7 @@ void compressed_sliced_output_column_builder::submit_materialization_requests(
                                            stream,
                                            mr);
 
-    target_ptr_offset += pruning_result.num_rows() * cudf::size_of(_cudf_type);
+    target_ptr_offset += pruning_result->num_rows() * cudf::size_of(_cudf_type);
   }
 }
 
@@ -2335,17 +2410,17 @@ void string_compressed_sliced_output_column_builder<
   size_t offset_buffer_size = sizeof(
     typename string_compressed_sliced_output_column_builder<large_string_mode>::offsets_type);
   for (const auto& [row_group, pruning_result] : *_pruning_results) {
-    if (pruning_result.partition_size() <= 0) {
+    if (pruning_result->partition_size() <= 0) {
       throw std::invalid_argument(
         "Compressed-sliced string materialization requires zone_map_partition_size > 0.");
     }
     const auto& column =
       get_column<string_compressed_sliced_column_interface>(row_group, _column_idx);
-    for (size_t partition_idx : pruning_result.partition_indexes()) {
+    for (size_t partition_idx : pruning_result->partition_indexes()) {
       char_buffer_size += column.get_char_partition_output_size(partition_idx);
     }
     offset_buffer_size +=
-      pruning_result.num_rows() *
+      pruning_result->num_rows() *
       sizeof(
         typename string_compressed_sliced_output_column_builder<large_string_mode>::offsets_type);
   }
@@ -2361,7 +2436,7 @@ void string_compressed_sliced_output_column_builder<
     auto const char_buffer         = column.char_buffer_view();
     auto const offset_buffer       = column.offset_buffer_view();
     auto const& compression_config = column.get_compression_config();
-    auto const& partition_indexes  = pruning_result.partition_indexes();
+    auto const& partition_indexes  = pruning_result->partition_indexes();
 
     size_t char_output_size{0};
     for (size_t partition_idx : partition_indexes) {
@@ -2380,18 +2455,18 @@ void string_compressed_sliced_output_column_builder<
                                            mr);
     char_target_ptr += char_output_size;
 
-    const size_t offset_output_size     = pruning_result.num_rows() * sizeof(offsets_type);
+    const size_t offset_output_size     = pruning_result->num_rows() * sizeof(offsets_type);
     auto* offset_materialization_target = offset_target_ptr;
     if constexpr (large_string_mode) {
       if (!column.is_large_string()) {
         _offset_conversion_buffers.emplace_back(
-          pruning_result.num_rows() * sizeof(int32_t), stream, mr);
+          pruning_result->num_rows() * sizeof(int32_t), stream, mr);
         offset_materialization_target =
           reinterpret_cast<std::byte*>(_offset_conversion_buffers.back().data());
         _offset_widening_requests.push_back(
           {reinterpret_cast<int32_t const*>(offset_materialization_target),
            reinterpret_cast<int64_t*>(offset_target_ptr),
-           static_cast<size_t>(pruning_result.num_rows())});
+           static_cast<size_t>(pruning_result->num_rows())});
       }
     } else {
       GQE_EXPECTS(!column.is_large_string(),
@@ -2431,7 +2506,7 @@ string_compressed_sliced_output_column_builder<large_string_mode>::make_cudf_col
   auto cudf_pinned_resource = cudf::get_pinned_memory_resource();
   size_t num_partitions     = 0;
   for (auto const& [/* row_group */ _, pruning_result] : *_pruning_results) {
-    num_partitions += pruning_result.partition_indexes().size();
+    num_partitions += pruning_result->partition_indexes().size();
   }
 
   rmm::device_uvector<offsets_type> partition_char_offsets_buffer(
@@ -2473,7 +2548,8 @@ string_compressed_sliced_output_column_builder<large_string_mode>::make_cudf_col
       auto partition_start = consolidated_partition.start;
       while (partition_start < consolidated_partition.end) {
         auto const partition_end =
-          std::min<cudf::size_type>(partition_start + partition_size, consolidated_partition.end);
+          partition_start +
+          std::min<cudf::size_type>(partition_size, consolidated_partition.end - partition_start);
         auto const row_count = partition_end - partition_start;
 #ifndef NDEBUG
         auto const partition_idx = static_cast<size_t>(partition_start / partition_size);
@@ -2492,8 +2568,8 @@ string_compressed_sliced_output_column_builder<large_string_mode>::make_cudf_col
 
   for (auto& [row_group, pruning_result] : *_pruning_results) {
     auto& column = get_column<string_compressed_sliced_column_interface>(row_group, _column_idx);
-    fill_partition_offsets(column, pruning_result, partition_offset_idx);
-    partition_offset_idx += pruning_result.partition_indexes().size();
+    fill_partition_offsets(column, *pruning_result, partition_offset_idx);
+    partition_offset_idx += pruning_result->partition_indexes().size();
   }
 
   // create a copy on device before adjust_offsets since we will do a binary search over this buffer
@@ -2636,43 +2712,94 @@ std::unique_ptr<cudf::table> output_table_builder::build(cuda::stream_ref stream
 
 namespace detail {
 
-compression::configuration make_compression_configuration(query_context const& query_ctx)
+compression::configuration make_compression_config(optimization_parameters const& opt_params)
 {
-  auto const& parameters = query_ctx.parameters;
-  return {.primary_compression_format            = parameters.compression_format,
-          .secondary_compression_format          = parameters.secondary_compression_format,
-          .compression_chunk_size                = parameters.compression_chunk_size,
-          .compression_ratio_threshold           = parameters.compression_ratio_threshold,
-          .secondary_compression_ratio_threshold = parameters.secondary_compression_ratio_threshold,
-          .secondary_compression_multiplier_threshold =
-            parameters.secondary_compression_multiplier_threshold,
-          .use_cpu_compression = parameters.use_cpu_compression,
-          .compression_level   = parameters.compression_level,
-          .decompress_backend  = parameters.decompression_backend};
+  // -1 selects the calibration profile's value.
+  auto const profile_override = [](double value) {
+    return value == -1.0 ? std::nullopt : std::optional{value};
+  };
+  std::optional<optimizer::cost_parameters> auto_selection;
+  if (opt_params.auto_compression_selection) {
+    // A plan names the format and backend of every unit, so a replay selects nothing on the
+    // DE. This is checked here, not when a session option is set, because the options of one
+    // request are applied in the order of their names, so the plan path may follow the backend.
+    GQE_EXPECTS(opt_params.decompression_backend != decompression_backend::de ||
+                  !opt_params.compression_format_plan_path.empty(),
+                "auto_compression_selection with decompression_backend=de is not implemented "
+                "without compression_format_plan_path",
+                std::invalid_argument);
+    auto_selection =
+      optimizer::make_cost_parameters(opt_params.auto_compression_profile,
+                                      profile_override(opt_params.auto_compression_memcpy_bw_gibps),
+                                      profile_override(opt_params.auto_compression_sm_advantage));
+  }
+  gqe::compression::configuration config{
+    .primary_compression_format            = opt_params.compression_format,
+    .secondary_compression_format          = opt_params.secondary_compression_format,
+    .compression_chunk_size                = opt_params.compression_chunk_size,
+    .compression_ratio_threshold           = opt_params.compression_ratio_threshold,
+    .secondary_compression_ratio_threshold = opt_params.secondary_compression_ratio_threshold,
+    .secondary_compression_multiplier_threshold =
+      opt_params.secondary_compression_multiplier_threshold,
+    .use_cpu_compression = opt_params.use_cpu_compression,
+    .compression_level   = opt_params.compression_level,
+    .decompress_backend  = opt_params.decompression_backend,
+    .auto_selection      = auto_selection};
+  if (config.auto_selection) {
+    optimizer::warn_if_calibrated_on_another_gpu(*config.auto_selection->profile,
+                                                 rmm::get_current_cuda_device());
+  }
+  return config;
+}
+
+bool stores_compressed(gqe::compression::configuration const& config)
+{
+  return config.auto_selection || config.primary_compression_format != compression_format::none;
+}
+
+/// Whether automatic selection compresses @p column. A column with nulls stays contiguous, since
+/// compressed-sliced storage cannot read back a null mask yet.
+[[nodiscard]] bool automatic_selection_applies(gqe::compression::configuration const& config,
+                                               cudf::column_view const& column)
+{
+  return config.auto_selection && column.null_count() == 0;
 }
 
 /**
  * @brief Select the physical storage layout for a column.
  *
+ * A column is compressed when a format is configured or automatic selection applies to it.
  * Uncompressed columns use contiguous storage. Compressed strings select their offset width based
  * on the size of the character data; all other compressed columns use compressed-sliced storage.
  *
  * @param column Column whose layout is being selected.
- * @param configured_format Configured primary compression format.
+ * @param config Compression configuration for the table being written.
  * @param stream Stream used when inspecting string character data.
  * @return The storage layout to use when materializing the column.
  */
 column_layout pick_column_layout(cudf::column_view const& column,
-                                 compression_format configured_format,
+                                 gqe::compression::configuration const& config,
                                  cuda::stream_ref stream)
 {
-  if (configured_format == compression_format::none) { return column_layout::contiguous; }
+  bool const is_compressed = config.primary_compression_format != compression_format::none ||
+                             automatic_selection_applies(config, column);
+  if (!is_compressed) { return column_layout::contiguous; }
   if (column.type().id() != cudf::type_id::STRING) { return column_layout::compressed_sliced; }
 
   auto const chars_size = cudf::strings_column_view(column).chars_size(stream);
   return chars_size > std::numeric_limits<int32_t>::max()
            ? column_layout::large_string_compressed_sliced
            : column_layout::string_compressed_sliced;
+}
+
+void require_partition_size_for_compressed_storage(compression::configuration const& config,
+                                                   cudf::size_type partition_size)
+{
+  if (stores_compressed(config) && partition_size <= 0) {
+    throw std::invalid_argument(
+      "Compressed in-memory writes require zone_map_partition_size > 0 because "
+      "compressed_sliced_column is the only supported compressed storage layout.");
+  }
 }
 
 /**
@@ -2682,12 +2809,15 @@ std::optional<table_statistics> write_row_group(
   in_memory_table::row_group_appender& row_group_appender,
   cudf::table_view input_table,
   rmm::device_async_resource_ref memory_resource,
-  memory_kind::type memory_kind,
   std::vector<cudf::size_type> const& column_indexes,
   std::vector<cudf::data_type> const& data_types,
   compression::configuration const& compression_config,
   cudf::size_type partition_size,
-  cuda::stream_ref stream)
+  size_t row_group,
+  optimizer::table_compression_plan const* plan,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr)
 {
   table_statistics row_group_statistics(input_table.num_rows(), data_types);
   // One row group per call. `append_table_statistics` sums this field.
@@ -2696,48 +2826,60 @@ std::optional<table_statistics> write_row_group(
   for (cudf::size_type column_idx = 0; column_idx < input_table.num_columns(); ++column_idx) {
     auto const& input_column   = input_table.column(column_idx);
     auto const destination_idx = column_indexes.at(column_idx);
-    auto cudf_column           = cudf::column(input_column, stream, memory_resource);
+    compression::column_units units{
+      .plan = plan, .column_position = static_cast<size_t>(column_idx), .row_group = row_group};
 
-    switch (
-      pick_column_layout(input_column, compression_config.primary_compression_format, stream)) {
+    switch (pick_column_layout(input_column, compression_config, stream)) {
       case column_layout::contiguous:
-        GQE_LOG_TRACE("Uncompressed column size {}", cudf_column.size());
-        columns.at(destination_idx) =
-          std::make_unique<contiguous_column>(std::move(cudf_column), stream, memory_resource);
+        GQE_LOG_TRACE("Uncompressed column size {}", input_column.size());
+        columns.at(destination_idx) = std::make_unique<contiguous_column>(
+          cudf::column(input_column, stream, memory_resource), stream, memory_resource);
         break;
+      // A compressed layout reads the input column directly, without a copy.
       case column_layout::compressed_sliced:
-        GQE_LOG_TRACE("Compressed sliced column size {}", cudf_column.size());
+        GQE_LOG_TRACE("Compressed sliced column size {}", input_column.size());
         columns.at(destination_idx) =
-          std::make_unique<compressed_sliced_column>(std::move(cudf_column),
+          std::make_unique<compressed_sliced_column>(input_column,
                                                      partition_size,
-                                                     memory_kind,
                                                      compression_config,
                                                      stream,
-                                                     memory_resource);
+                                                     memory_resource,
+                                                     compute_mr,
+                                                     host_compute_mr,
+                                                     compressed_sliced_column::allocator_type{},
+                                                     &units);
         break;
       case column_layout::string_compressed_sliced:
-        columns.at(destination_idx) =
-          std::make_unique<string_compressed_sliced_column<false>>(std::move(cudf_column),
-                                                                   partition_size,
-                                                                   memory_kind,
-                                                                   compression_config,
-                                                                   stream,
-                                                                   memory_resource);
+        columns.at(destination_idx) = std::make_unique<string_compressed_sliced_column<false>>(
+          input_column,
+          partition_size,
+          compression_config,
+          stream,
+          memory_resource,
+          compute_mr,
+          host_compute_mr,
+          string_compressed_sliced_column<false>::allocator_type{},
+          &units);
         break;
       case column_layout::large_string_compressed_sliced:
-        columns.at(destination_idx) =
-          std::make_unique<string_compressed_sliced_column<true>>(std::move(cudf_column),
-                                                                  partition_size,
-                                                                  memory_kind,
-                                                                  compression_config,
-                                                                  stream,
-                                                                  memory_resource);
+        columns.at(destination_idx) = std::make_unique<string_compressed_sliced_column<true>>(
+          input_column,
+          partition_size,
+          compression_config,
+          stream,
+          memory_resource,
+          compute_mr,
+          host_compute_mr,
+          string_compressed_sliced_column<true>::allocator_type{},
+          &units);
         break;
     }
 
-    row_group_statistics.add_column_statistics(
-      {.column_id         = static_cast<size_t>(destination_idx),
-       .compression_stats = columns.at(destination_idx)->get_compression_stats()});
+    add_column_and_unit_statistics(row_group_statistics,
+                                   *columns.at(destination_idx),
+                                   static_cast<size_t>(destination_idx),
+                                   row_group,
+                                   units);
   }
 
   auto zone_map = partition_size > 0
@@ -2758,12 +2900,15 @@ std::optional<table_statistics> write_row_group(
   shared_in_memory_table::row_group_appender& row_group_appender,
   cudf::table_view input_table,
   rmm::device_async_resource_ref memory_resource,
-  memory_kind::type memory_kind,
   std::vector<cudf::size_type> const& column_indexes,
   std::vector<cudf::data_type> const& data_types,
   compression::configuration const& compression_config,
   cudf::size_type partition_size,
-  cuda::stream_ref stream)
+  size_t row_group,
+  optimizer::table_compression_plan const* plan,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr)
 {
   // TODO: Fix multi-rank write statistics before allowing every rank to publish.
   if (!gqe::utility::multi_process::nvshmem_rank_zero()) { return std::nullopt; }
@@ -2779,10 +2924,15 @@ std::optional<table_statistics> write_row_group(
   for (cudf::size_type column_idx = 0; column_idx < input_table.num_columns(); ++column_idx) {
     auto const& input_column   = input_table.column(column_idx);
     auto const destination_idx = column_indexes.at(column_idx);
-    auto const layout =
-      pick_column_layout(input_column, compression_config.primary_compression_format, stream);
-    column_compression_statistics compression_statistics;
+    auto const layout          = pick_column_layout(input_column, compression_config, stream);
+    compression::column_units units{
+      .plan = plan, .column_position = static_cast<size_t>(column_idx), .row_group = row_group};
+    auto const add_statistics = [&](auto const& column) {
+      add_column_and_unit_statistics(
+        row_group_statistics, column, static_cast<size_t>(destination_idx), row_group, units);
+    };
 
+    // A compressed layout reads the input column directly, without a copy.
     switch (layout) {
       case column_layout::contiguous: {
         using storage_t = shared_contiguous_column_storage;
@@ -2790,59 +2940,61 @@ std::optional<table_statistics> write_row_group(
           input_column, stream, memory_resource, alloc);
         auto const handle = segment.get_handle_from_address(storage);
         column_handles.at(destination_idx).emplace(layout, handle);
-        compression_statistics = shared_contiguous_column(segment, handle).get_compression_stats();
+        add_statistics(shared_contiguous_column(segment, handle));
         break;
       }
       case column_layout::compressed_sliced: {
         using storage_t = shared_compressed_sliced_column_storage;
-        auto* storage   = segment.construct<storage_t>(boost::interprocess::anonymous_instance)(
-          cudf::column(input_column, stream, memory_resource),
-          partition_size,
-          memory_kind,
-          compression_config,
-          stream,
-          memory_resource,
-          alloc);
+        auto* storage =
+          segment.construct<storage_t>(boost::interprocess::anonymous_instance)(input_column,
+                                                                                partition_size,
+                                                                                compression_config,
+                                                                                stream,
+                                                                                memory_resource,
+                                                                                compute_mr,
+                                                                                host_compute_mr,
+                                                                                alloc,
+                                                                                &units);
         auto const handle = segment.get_handle_from_address(storage);
         column_handles.at(destination_idx).emplace(layout, handle);
-        compression_statistics = storage->get_compression_stats();
+        add_statistics(*storage);
         break;
       }
       case column_layout::string_compressed_sliced: {
         using storage_t = shared_string_compressed_sliced_column_storage<false>;
-        auto* storage   = segment.construct<storage_t>(boost::interprocess::anonymous_instance)(
-          cudf::column(input_column, stream, memory_resource),
-          partition_size,
-          memory_kind,
-          compression_config,
-          stream,
-          memory_resource,
-          alloc);
+        auto* storage =
+          segment.construct<storage_t>(boost::interprocess::anonymous_instance)(input_column,
+                                                                                partition_size,
+                                                                                compression_config,
+                                                                                stream,
+                                                                                memory_resource,
+                                                                                compute_mr,
+                                                                                host_compute_mr,
+                                                                                alloc,
+                                                                                &units);
         auto const handle = segment.get_handle_from_address(storage);
         column_handles.at(destination_idx).emplace(layout, handle);
-        compression_statistics = storage->get_compression_stats();
+        add_statistics(*storage);
         break;
       }
       case column_layout::large_string_compressed_sliced: {
         using storage_t = shared_string_compressed_sliced_column_storage<true>;
-        auto* storage   = segment.construct<storage_t>(boost::interprocess::anonymous_instance)(
-          cudf::column(input_column, stream, memory_resource),
-          partition_size,
-          memory_kind,
-          compression_config,
-          stream,
-          memory_resource,
-          alloc);
+        auto* storage =
+          segment.construct<storage_t>(boost::interprocess::anonymous_instance)(input_column,
+                                                                                partition_size,
+                                                                                compression_config,
+                                                                                stream,
+                                                                                memory_resource,
+                                                                                compute_mr,
+                                                                                host_compute_mr,
+                                                                                alloc,
+                                                                                &units);
         auto const handle = segment.get_handle_from_address(storage);
         column_handles.at(destination_idx).emplace(layout, handle);
-        compression_statistics = storage->get_compression_stats();
+        add_statistics(*storage);
         break;
       }
     }
-
-    row_group_statistics.add_column_statistics(
-      {.column_id         = static_cast<size_t>(destination_idx),
-       .compression_stats = std::move(compression_statistics)});
   }
 
   for (auto const& handle : column_handles) {
@@ -2871,23 +3023,26 @@ std::optional<table_statistics> write_row_group(
 
 }  // namespace detail
 
-in_memory_write_task::in_memory_write_task(context_reference ctx_ref,
-                                           int32_t task_id,
-                                           int32_t stage_id,
-                                           std::shared_ptr<task> input,
-                                           rmm::device_async_resource_ref non_owned_memory_resource,
-                                           row_group_appender_t row_group_appender,
-                                           memory_kind::type memory_kind,
-                                           std::vector<cudf::size_type> column_indexes,
-                                           std::vector<cudf::data_type> data_types,
-                                           table_statistics_manager* statistics)
+in_memory_write_task::in_memory_write_task(
+  context_reference ctx_ref,
+  int32_t task_id,
+  int32_t stage_id,
+  std::shared_ptr<task> input,
+  rmm::device_async_resource_ref non_owned_memory_resource,
+  row_group_appender_t row_group_appender,
+  std::vector<cudf::size_type> column_indexes,
+  std::vector<cudf::data_type> data_types,
+  table_statistics_manager* statistics,
+  size_t row_group,
+  std::shared_ptr<optimizer::table_compression_plan const> compression_plan)
   : write_task_base(ctx_ref, task_id, stage_id, input),
     _non_owned_memory_resource(non_owned_memory_resource),
     _row_group_appender(std::move(row_group_appender)),
-    _memory_kind(memory_kind),
     _column_indexes(std::move(column_indexes)),
     _data_types(std::move(data_types)),
-    _statistics(statistics)
+    _statistics(statistics),
+    _row_group(row_group),
+    _compression_plan(std::move(compression_plan))
 {
 }
 
@@ -2901,13 +3056,8 @@ void in_memory_write_task::execute()
   assert(dependent_tasks.size() == 1);
   auto const input_table        = *dependent_tasks[0]->result();
   auto const partition_size     = get_query_context()->parameters.zone_map_partition_size;
-  auto const compression_config = detail::make_compression_configuration(*get_query_context());
-  if (compression_config.primary_compression_format != compression_format::none &&
-      partition_size <= 0) {
-    throw std::invalid_argument(
-      "Compressed in-memory writes require zone_map_partition_size > 0 because "
-      "compressed_sliced_column is the only supported compressed storage layout.");
-  }
+  auto const compression_config = detail::make_compression_config(get_query_context()->parameters);
+  detail::require_partition_size_for_compressed_storage(compression_config, partition_size);
 
   auto const num_columns = _column_indexes.size();
   if (_data_types.size() != num_columns) {
@@ -2926,15 +3076,19 @@ void in_memory_write_task::execute()
 
   auto row_group_statistics = std::visit(
     [&](auto& row_group_appender) {
-      return detail::write_row_group(row_group_appender,
-                                     input_table,
-                                     _non_owned_memory_resource,
-                                     _memory_kind,
-                                     _column_indexes,
-                                     _data_types,
-                                     compression_config,
-                                     partition_size,
-                                     stream);
+      return detail::write_row_group(
+        row_group_appender,
+        input_table,
+        _non_owned_memory_resource,
+        _column_indexes,
+        _data_types,
+        compression_config,
+        partition_size,
+        _row_group,
+        _compression_plan.get(),
+        stream,
+        rmm::mr::get_current_device_resource_ref(),
+        get_context_reference()._task_manager_context->get_host_compute_memory_resource());
     },
     _row_group_appender);
   if (row_group_statistics) { _statistics->append_table_statistics(*row_group_statistics); }
@@ -3045,10 +3199,11 @@ std::vector<std::unique_ptr<write_task_base>> in_memory_writeable_view::get_writ
                                                                  std::move(task_parameter.input),
                                                                  memory_resource,
                                                                  std::move(row_group_appender),
-                                                                 memory_kind,
                                                                  column_indexes,
                                                                  data_types,
-                                                                 statistics));
+                                                                 statistics,
+                                                                 task_parameter.row_group,
+                                                                 task_parameter.compression_plan));
   }
 
   return write_tasks;

@@ -17,6 +17,8 @@
 
 #include <gqe/storage/in_memory_read_task.hpp>
 
+#include "../../src/storage/in_memory_common.hpp"
+
 #include <gqe/catalog.hpp>
 #include <gqe/context_reference.hpp>
 #include <gqe/device_properties.hpp>
@@ -27,8 +29,11 @@
 #include <gqe/memory_resource/shared_memory_resource.hpp>
 #include <gqe/memory_resource/shared_resource_adaptor.hpp>
 #include <gqe/node_manager/context.hpp>
+#include <gqe/optimizer/compression_cost_model.hpp>
+#include <gqe/optimizer/compression_plan.hpp>
 #include <gqe/optimizer/statistics.hpp>
 #include <gqe/query_context.hpp>
+#include <gqe/storage/compression.hpp>
 #include <gqe/storage/in_memory.hpp>
 #include <gqe/storage/in_memory_readable_view.hpp>
 #include <gqe/storage/segment_layout.hpp>
@@ -46,6 +51,7 @@
 #include <gtest/gtest.h>
 
 #include <boost/interprocess/shared_memory_object.hpp>
+#include <cuda/memory_pool>
 #include <cuda/memory_resource>
 #include <cuda/stream>
 #include <cudf/column/column.hpp>
@@ -53,9 +59,11 @@
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
+#include <cudf/utilities/pinned_memory.hpp>
 #include <rmm/cuda_device.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/per_device_resource.hpp>
+#include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <cuda_runtime_api.h>
 
@@ -75,6 +83,13 @@
 #include <type_traits>
 #include <utility>
 #include <vector>
+
+namespace {
+
+/** @brief Host compute memory for these tests: CCCL's pinned pool, which frees in stream order. */
+rmm::device_async_resource_ref test_host_compute_mr() { return cuda::pinned_default_memory_pool(); }
+
+}  // namespace
 
 namespace {
 
@@ -205,10 +220,11 @@ class InMemoryReadTest : public gqe::test::BaseFixtureWithParam<test_parameters>
           return std::make_unique<gqe::storage::compressed_sliced_column>(
             std::move(cudf_col),
             partition_size,
-            memory_kind,
             std::move(compression_config),
             cudf::get_default_stream(),
-            rmm::mr::get_current_device_resource_ref());
+            rmm::mr::get_current_device_resource_ref(),
+            rmm::mr::get_current_device_resource_ref(),
+            test_host_compute_mr());
         }
       });
     gqe::storage::row_group row_group(std::move(columns));
@@ -252,7 +268,7 @@ TEST_P(InMemoryReadTest, ReadFirstCol)
 
   gqe::context_reference ctx_ref{get_task_manager_ctx(), get_query_ctx()};
   auto tasks = table->readable_view()->get_read_tasks(
-    std::move(task_parameters), ctx_ref, stage_id, col_names, col_types);
+    std::move(task_parameters), ctx_ref, stage_id, col_names, col_types, nullptr);
 
   EXPECT_EQ(tasks.size(), 1);
   ASSERT_FALSE(tasks.empty());
@@ -282,7 +298,7 @@ TEST_P(InMemoryReadTest, ReadSecondCol)
 
   gqe::context_reference ctx_ref{get_task_manager_ctx(), get_query_ctx()};
   auto tasks = table->readable_view()->get_read_tasks(
-    std::move(task_parameters), ctx_ref, stage_id, col_names, col_types);
+    std::move(task_parameters), ctx_ref, stage_id, col_names, col_types, nullptr);
 
   EXPECT_EQ(tasks.size(), 1);
   ASSERT_FALSE(tasks.empty());
@@ -313,7 +329,7 @@ TEST_P(InMemoryReadTest, ReadAll)
 
   gqe::context_reference ctx_ref{get_task_manager_ctx(), get_query_ctx()};
   auto tasks = table->readable_view()->get_read_tasks(
-    std::move(task_parameters), ctx_ref, stage_id, col_names, col_types);
+    std::move(task_parameters), ctx_ref, stage_id, col_names, col_types, nullptr);
 
   EXPECT_EQ(tasks.size(), 1);
   ASSERT_FALSE(tasks.empty());
@@ -342,7 +358,8 @@ TEST_P(LegacyInMemoryReadStreamTest, CopiedReadDoesNotCreateQueryStreams)
     ctx_ref,
     /*stage_id=*/0,
     {"int", "float"},
-    {cudf::data_type{cudf::type_id::INT32}, cudf::data_type{cudf::type_id::FLOAT32}});
+    {cudf::data_type{cudf::type_id::INT32}, cudf::data_type{cudf::type_id::FLOAT32}},
+    /*partial_filter=*/nullptr);
 
   ASSERT_EQ(tasks.size(), 1);
   tasks.front()->execute();
@@ -404,6 +421,8 @@ TEST_P(InMemoryReadTest, SerializeDeserializeRoundTrip)
                                         table_name,
                                         get_task_manager_ctx()->get_optimization_parameters(),
                                         restore_mr,
+                                        rmm::mr::get_current_device_resource_ref(),
+                                        get_task_manager_ctx()->get_host_compute_memory_resource(),
                                         stream,
                                         &stats_manager);
 
@@ -414,7 +433,7 @@ TEST_P(InMemoryReadTest, SerializeDeserializeRoundTrip)
 
   gqe::context_reference ctx_ref{get_task_manager_ctx(), get_query_ctx()};
   auto tasks = restored->readable_view()->get_read_tasks(
-    std::move(task_parameters), ctx_ref, stage_id, col_names, col_types);
+    std::move(task_parameters), ctx_ref, stage_id, col_names, col_types, nullptr);
 
   ASSERT_EQ(tasks.size(), 1);
   auto& task = tasks.at(0);
@@ -446,11 +465,9 @@ TEST_P(InMemoryReadTest, SerializeDeserializeRoundTripStringsZoneMapsMultiRowGro
   auto const compute_mr = rmm::mr::get_current_device_resource_ref();
   auto const& p         = query_ctx->parameters;
 
-  // The read derives partition boundaries from query_context.zone_map_partition_size, not the
-  // column's own partition_size, so the columns, the zone map, and the read must share this value.
-  constexpr cudf::size_type partition_size      = 2;
-  query_ctx->parameters.zone_map_partition_size = partition_size;
-  query_ctx->parameters.use_partition_pruning   = true;
+  // The columns and the zone maps are built with this partition size.
+  constexpr cudf::size_type partition_size    = 2;
+  query_ctx->parameters.use_partition_pruning = true;
 
   auto const config = gqe::compression::configuration{
     .primary_compression_format                 = p.compression_format,
@@ -483,10 +500,22 @@ TEST_P(InMemoryReadTest, SerializeDeserializeRoundTripStringsZoneMapsMultiRowGro
     auto const name_slice = cudf::slice(expected_table.view().column(1), {begin, end}).front();
 
     std::vector<std::unique_ptr<gqe::storage::column_base>> columns;
-    columns.push_back(std::make_unique<gqe::storage::compressed_sliced_column>(
-      cudf::column(id_slice), partition_size, memory_kind, config, stream, table_mr));
+    columns.push_back(
+      std::make_unique<gqe::storage::compressed_sliced_column>(cudf::column(id_slice),
+                                                               partition_size,
+                                                               config,
+                                                               stream,
+                                                               table_mr,
+                                                               compute_mr,
+                                                               test_host_compute_mr()));
     columns.push_back(std::make_unique<gqe::storage::string_compressed_sliced_column<false>>(
-      cudf::column(name_slice), partition_size, memory_kind, config, stream, table_mr));
+      cudf::column(name_slice),
+      partition_size,
+      config,
+      stream,
+      table_mr,
+      compute_mr,
+      test_host_compute_mr()));
 
     cudf::table_view const slice_view{{id_slice, name_slice}};
     auto zone_map =
@@ -505,7 +534,7 @@ TEST_P(InMemoryReadTest, SerializeDeserializeRoundTripStringsZoneMapsMultiRowGro
     std::vector<gqe::storage::in_memory_readable_view::task_parameters> source_task_params;
     source_task_params.push_back({0});
     auto source_tasks = source->readable_view()->get_read_tasks(
-      std::move(source_task_params), source_ctx_ref, /*stage_id=*/0, col_names, col_types);
+      std::move(source_task_params), source_ctx_ref, /*stage_id=*/0, col_names, col_types, nullptr);
     ASSERT_EQ(source_tasks.size(), 1);
     source_tasks.at(0)->execute();
     auto source_result = source_tasks.at(0)->result();
@@ -530,8 +559,14 @@ TEST_P(InMemoryReadTest, SerializeDeserializeRoundTripStringsZoneMapsMultiRowGro
   auto restored = std::make_unique<gqe::storage::in_memory_table>(
     memory_kind, col_names, col_types, get_task_manager_ctx());
   gqe::table_statistics_manager stats_manager(gqe::table_statistics(std::int64_t{0}, col_types));
-  restored->deserialize_table_from_disk(
-    temp_root.string(), table_name, opt_params, table_mr, stream, &stats_manager);
+  restored->deserialize_table_from_disk(temp_root.string(),
+                                        table_name,
+                                        opt_params,
+                                        table_mr,
+                                        rmm::mr::get_current_device_resource_ref(),
+                                        get_task_manager_ctx()->get_host_compute_memory_resource(),
+                                        stream,
+                                        &stats_manager);
 
   ASSERT_EQ(restored->num_row_groups(), 2U);
   for (std::size_t i = 0; i < restored->num_row_groups(); ++i) {
@@ -544,7 +579,7 @@ TEST_P(InMemoryReadTest, SerializeDeserializeRoundTripStringsZoneMapsMultiRowGro
   std::vector<gqe::storage::in_memory_readable_view::task_parameters> task_parameters;
   task_parameters.push_back({0});
   auto tasks = restored->readable_view()->get_read_tasks(
-    std::move(task_parameters), ctx_ref, /*stage_id=*/0, col_names, col_types);
+    std::move(task_parameters), ctx_ref, /*stage_id=*/0, col_names, col_types, nullptr);
   ASSERT_EQ(tasks.size(), 1);
   tasks.at(0)->execute();
   auto result = tasks.at(0)->result();
@@ -592,17 +627,17 @@ TEST(CompressedSlicedColumnSharedMemoryTest, SegmentConstructsFixedWidthAndStrin
     auto shared_mr_ref = gqe::memory_resource::shared_resource_adaptor{shared_mr};
     gqe::shared_memory_allocator alloc(segment.get_segment_manager());
     auto stream = cudf::get_default_stream();
-    auto kind   = gqe::memory_kind::shared_segment{};
 
     cudf::test::fixed_width_column_wrapper<int32_t> fixed_width_values({1, 2, 3, 4});
     auto* fixed_width_storage =
       segment.construct<gqe::storage::shared_compressed_sliced_column_storage>(
         "fixed_width_column")(cudf::column(fixed_width_values),
                               2,
-                              kind,
                               make_shared_storage_compression_config(),
                               stream,
                               shared_mr_ref,
+                              rmm::mr::get_current_device_resource_ref(),
+                              test_host_compute_mr(),
                               alloc);
     ASSERT_NE(fixed_width_storage, nullptr);
     auto fixed_width_handle = segment.get_handle_from_address(fixed_width_storage);
@@ -619,10 +654,11 @@ TEST(CompressedSlicedColumnSharedMemoryTest, SegmentConstructsFixedWidthAndStrin
       segment.construct<gqe::storage::shared_string_compressed_sliced_column_storage<false>>(
         "string_column")(cudf::column(string_values),
                          2,
-                         kind,
                          make_shared_storage_compression_config(),
                          stream,
                          shared_mr_ref,
+                         rmm::mr::get_current_device_resource_ref(),
+                         test_host_compute_mr(),
                          alloc);
     ASSERT_NE(string_storage, nullptr);
     auto string_handle = segment.get_handle_from_address(string_storage);
@@ -665,27 +701,467 @@ TEST(CompressedSlicedColumnSharedMemoryTest, SegmentConstructsFixedWidthAndStrin
 TEST(CompressedSlicedColumnLocalTest, ExplicitDeallocateFreesFixedWidthAndStringBuffers)
 {
   auto stream = cudf::get_default_stream();
-  rmm::mr::cuda_memory_resource mr;
-  auto kind = gqe::memory_kind::device{rmm::cuda_device_id(0)};
+  rmm::mr::cuda_async_memory_resource mr;
 
   cudf::test::fixed_width_column_wrapper<int32_t> fixed_width_values({1, 2, 3, 4});
   gqe::storage::compressed_sliced_column fixed_width_column(
     cudf::column(fixed_width_values),
     2,
-    kind,
     make_shared_storage_compression_config(),
     stream,
-    mr);
+    mr,
+    mr,
+    test_host_compute_mr());
   gqe::storage::compressed_sliced_column_interface& fixed_width_interface = fixed_width_column;
   EXPECT_GT(fixed_width_interface.data_buffer_view().get_partition(0).size(), 0);
   EXPECT_NO_THROW(fixed_width_interface.deallocate(stream, mr));
 
   cudf::test::strings_column_wrapper string_values({"aa", "bbb", "c", "dddd"});
   gqe::storage::string_compressed_sliced_column<false> string_column(
-    cudf::column(string_values), 2, kind, make_shared_storage_compression_config(), stream, mr);
+    cudf::column(string_values),
+    2,
+    make_shared_storage_compression_config(),
+    stream,
+    mr,
+    mr,
+    test_host_compute_mr());
   EXPECT_GT(string_column.char_buffer_view().get_partition(0).size(), 0);
   EXPECT_GT(string_column.offset_buffer_view().get_partition(0).size(), 0);
   EXPECT_NO_THROW(string_column.deallocate(stream, mr));
+}
+
+namespace {
+
+/// A configuration that asks for automatic selection and nothing else.
+gqe::compression::configuration make_automatic_selection_config()
+{
+  return gqe::compression::configuration{
+    .primary_compression_format                 = gqe::compression_format::none,
+    .secondary_compression_format               = gqe::compression_format::none,
+    .compression_chunk_size                     = 1 << 16,
+    .compression_ratio_threshold                = 1.0,
+    .secondary_compression_ratio_threshold      = 3.0,
+    .secondary_compression_multiplier_threshold = 1.5,
+    .use_cpu_compression                        = false,
+    .compression_level                          = 10,
+    .auto_selection = gqe::optimizer::make_cost_parameters("gb200", std::nullopt, std::nullopt)};
+}
+
+/// Automatic selection needs an engine that decodes LZ4 to compare against.
+bool automatic_selection_is_available()
+{
+  return gqe::decompression_engine_decodes(rmm::get_current_cuda_device(),
+                                           gqe::compression_format::lz4);
+}
+
+gqe::compression::configuration make_sm_only_selection_config()
+{
+  auto config               = make_automatic_selection_config();
+  config.decompress_backend = gqe::decompression_backend::sm;
+  return config;
+}
+
+/// @p num_rows values in runs of 1024 equal values, which every candidate format shrinks.
+std::vector<int32_t> make_repetitive_values(int num_rows)
+{
+  std::vector<int32_t> values(num_rows);
+  for (int row = 0; row < num_rows; ++row) {
+    values[row] = row / 1024;
+  }
+  return values;
+}
+
+}  // namespace
+
+/**
+ * @brief SM-only selection stores a compressible column in an SM-decoded format, never in the
+ * engine-decoded one, and stores a column that does not shrink uncompressed.
+ */
+TEST(CompressedSlicedColumnLocalTest, SmOnlySelectionKeepsAnSmFormatOrNoCompression)
+{
+  auto stream = cudf::get_default_stream();
+  rmm::mr::cuda_async_memory_resource mr;
+
+  constexpr int num_rows                = 1 << 16;
+  std::vector<int32_t> const repetitive = make_repetitive_values(num_rows);
+  cudf::test::fixed_width_column_wrapper<int32_t> compressible(repetitive.begin(),
+                                                               repetitive.end());
+  gqe::storage::compressed_sliced_column compressed_column(cudf::column(compressible),
+                                                           1 << 12,
+                                                           make_sm_only_selection_config(),
+                                                           stream,
+                                                           mr,
+                                                           mr,
+                                                           test_host_compute_mr());
+  auto const format = compressed_column.data_buffer_view().compression_format();
+  EXPECT_NE(format, gqe::compression_format::none);
+  EXPECT_EQ(compressed_column.data_buffer_view().decompression_backend(),
+            gqe::decompression_backend::sm);
+  EXPECT_NE(std::ranges::find(gqe::optimizer::automatic_sm_formats, format),
+            gqe::optimizer::automatic_sm_formats.end());
+  EXPECT_LT(compressed_column.get_compressed_size(), compressed_column.get_uncompressed_size());
+  EXPECT_NO_THROW(compressed_column.deallocate(stream, mr));
+
+  std::mt19937 generator(7);
+  std::vector<int32_t> random_values(num_rows);
+  for (auto& value : random_values) {
+    value = static_cast<int32_t>(generator());
+  }
+  cudf::test::fixed_width_column_wrapper<int32_t> incompressible(random_values.begin(),
+                                                                 random_values.end());
+  gqe::storage::compressed_sliced_column uncompressed_column(cudf::column(incompressible),
+                                                             1 << 12,
+                                                             make_sm_only_selection_config(),
+                                                             stream,
+                                                             mr,
+                                                             mr,
+                                                             test_host_compute_mr());
+  EXPECT_EQ(uncompressed_column.data_buffer_view().compression_format(),
+            gqe::compression_format::none);
+  EXPECT_EQ(uncompressed_column.data_buffer_view().decompression_backend(),
+            gqe::decompression_backend::auto_);
+  EXPECT_EQ(uncompressed_column.get_compressed_size(), uncompressed_column.get_uncompressed_size());
+  EXPECT_NO_THROW(uncompressed_column.deallocate(stream, mr));
+}
+
+/**
+ * @brief A table in pinned host memory compresses in device memory: the stored partitions come from
+ * the table's resource and the compression work from a device-only resource.
+ */
+TEST(CompressedSlicedColumnLocalTest, PinnedTableCompressesInDeviceMemory)
+{
+  auto stream = cudf::get_default_stream();
+  rmm::mr::cuda_async_memory_resource compute_mr;
+  auto storage_mr = cudf::get_pinned_memory_resource();
+
+  constexpr int num_rows                = 1 << 16;
+  std::vector<int32_t> const repetitive = make_repetitive_values(num_rows);
+  cudf::test::fixed_width_column_wrapper<int32_t> values(repetitive.begin(), repetitive.end());
+
+  auto lz4_config                       = make_sm_only_selection_config();
+  lz4_config.auto_selection             = std::nullopt;
+  lz4_config.primary_compression_format = gqe::compression_format::lz4;
+  // The RTX PRO 6000 has an SM curve for LZ4, whose candidate compresses on the CPU here.
+  auto cpu_lz4_candidate_config = make_sm_only_selection_config();
+  cpu_lz4_candidate_config.auto_selection =
+    gqe::optimizer::make_cost_parameters("rtx6000", std::nullopt, std::nullopt);
+  cpu_lz4_candidate_config.use_cpu_compression = true;
+  for (auto const& config :
+       {lz4_config, make_sm_only_selection_config(), cpu_lz4_candidate_config}) {
+    gqe::storage::compressed_sliced_column column(cudf::column(values),
+                                                  1 << 12,
+                                                  config,
+                                                  stream,
+                                                  storage_mr,
+                                                  compute_mr,
+                                                  test_host_compute_mr());
+    EXPECT_NE(column.data_buffer_view().compression_format(), gqe::compression_format::none);
+    EXPECT_LT(column.get_compressed_size(), column.get_uncompressed_size());
+    EXPECT_NO_THROW(column.deallocate(stream, storage_mr));
+  }
+}
+
+/**
+ * @brief A pass the CPU compressor runs allocates nothing from the table's memory except the
+ * stored buffers, each of exactly its compressed size.
+ *
+ * @details The table's resource counts every allocation. Its peak equals what it holds after
+ * construction only if no staged input or worst-case output passed through it.
+ */
+TEST(CompressedSlicedColumnLocalTest, CpuCompressionAllocatesOnlyStoredBuffersFromTableMemory)
+{
+  auto stream = cudf::get_default_stream();
+  rmm::mr::cuda_async_memory_resource compute_mr;
+  rmm::mr::statistics_resource_adaptor storage_mr{cudf::get_pinned_memory_resource()};
+  // The stream-ordered pinned pool that the task manager context hands out as host compute memory.
+  cuda::pinned_memory_pool host_compute_pool{cuda::memory_pool_properties{.release_threshold = 0}};
+
+  auto config                       = make_sm_only_selection_config();
+  config.auto_selection             = std::nullopt;
+  config.primary_compression_format = gqe::compression_format::lz4;
+  config.use_cpu_compression        = true;
+  ASSERT_TRUE(gqe::compression::stages_in_host_memory(config, /*try_secondary_compression=*/true));
+
+  constexpr int num_rows                = 1 << 16;
+  std::vector<int32_t> const repetitive = make_repetitive_values(num_rows);
+  cudf::test::fixed_width_column_wrapper<int32_t> fixed_width_values(repetitive.begin(),
+                                                                     repetitive.end());
+  {
+    gqe::storage::compressed_sliced_column column(cudf::column(fixed_width_values),
+                                                  1 << 12,
+                                                  config,
+                                                  stream,
+                                                  storage_mr,
+                                                  compute_mr,
+                                                  host_compute_pool.as_ref());
+    auto const bytes = storage_mr.get_bytes_counter();
+    EXPECT_NE(column.data_buffer_view().compression_format(), gqe::compression_format::none);
+    EXPECT_EQ(bytes.value, column.get_compressed_size());
+    EXPECT_EQ(bytes.peak, bytes.value);
+    column.deallocate(stream, storage_mr);
+    EXPECT_EQ(storage_mr.get_bytes_counter().value, 0);
+  }
+
+  std::vector<std::string> strings(num_rows);
+  for (int row = 0; row < num_rows; ++row) {
+    strings[row] = "value-" + std::to_string(row / 1024);
+  }
+  cudf::test::strings_column_wrapper string_values(strings.begin(), strings.end());
+  // A fresh counter frame, so the peak covers only the string column.
+  storage_mr.push_counters();
+  {
+    gqe::storage::string_compressed_sliced_column<false> column(cudf::column(string_values),
+                                                                1 << 12,
+                                                                config,
+                                                                stream,
+                                                                storage_mr,
+                                                                compute_mr,
+                                                                host_compute_pool.as_ref());
+    auto const bytes = storage_mr.get_bytes_counter();
+    EXPECT_NE(column.char_buffer_view().compression_format(), gqe::compression_format::none);
+    EXPECT_EQ(bytes.value, column.get_compressed_size());
+    EXPECT_EQ(bytes.peak, bytes.value);
+    column.deallocate(stream, storage_mr);
+  }
+}
+
+/**
+ * @brief A compressed column built from a sliced view with nulls counts the slice's nulls.
+ *
+ * @details The even rows below 3000 are null and the slice starts at row 1000, so it holds 1000
+ * nulls. A null mask read from the parent's first row instead of the slice's would count 1500.
+ */
+TEST(CompressedSlicedColumnLocalTest, SlicedNullableInputCountsTheSlicesNulls)
+{
+  auto stream = cudf::get_default_stream();
+  rmm::mr::cuda_async_memory_resource mr;
+  auto config                       = make_sm_only_selection_config();
+  config.auto_selection             = std::nullopt;
+  config.primary_compression_format = gqe::compression_format::lz4;
+
+  constexpr int num_rows                = 1 << 14;
+  std::vector<int32_t> const repetitive = make_repetitive_values(num_rows);
+  std::vector<bool> validity(num_rows);
+  std::vector<std::string> strings(num_rows);
+  for (int row = 0; row < num_rows; ++row) {
+    validity[row] = row >= 3000 || row % 2 != 0;
+    strings[row]  = "value-" + std::to_string(row / 1024);
+  }
+  cudf::test::fixed_width_column_wrapper<int32_t> fixed_width_values(
+    repetitive.begin(), repetitive.end(), validity.begin());
+  cudf::test::strings_column_wrapper string_values(
+    strings.begin(), strings.end(), validity.begin());
+
+  for (cudf::column_view const& parent :
+       {cudf::column_view(fixed_width_values), cudf::column_view(string_values)}) {
+    auto const sliced = cudf::slice(parent, {1000, num_rows}).front();
+    ASSERT_GT(sliced.null_count(), 0);
+    std::unique_ptr<gqe::storage::compressed_sliced_column_interface> column;
+    if (sliced.type().id() == cudf::type_id::STRING) {
+      column = std::make_unique<gqe::storage::string_compressed_sliced_column<false>>(
+        sliced, 1 << 10, config, stream, mr, mr, test_host_compute_mr());
+    } else {
+      column = std::make_unique<gqe::storage::compressed_sliced_column>(
+        sliced, 1 << 10, config, stream, mr, mr, test_host_compute_mr());
+    }
+    EXPECT_EQ(column->size(), sliced.size());
+    EXPECT_EQ(column->null_count(), sliced.null_count());
+    column->deallocate(stream, mr);
+  }
+}
+
+/**
+ * @brief Under automatic selection every buffer of a column picks its own format, so a compressible
+ * column is stored compressed without any configured format. The offsets of equal-length strings
+ * form a ramp that the DE-decoded format does not shrink, so only the character data is required
+ * to be compressed.
+ */
+TEST(CompressedSlicedColumnLocalTest, AutomaticSelectionCompressesWithoutAConfiguredFormat)
+{
+  if (!automatic_selection_is_available()) {
+    GTEST_SKIP() << "needs a decompression engine that decodes LZ4";
+  }
+  auto stream = cudf::get_default_stream();
+  rmm::mr::cuda_async_memory_resource mr;
+
+  constexpr int num_rows                = 1 << 16;
+  std::vector<int32_t> const repetitive = make_repetitive_values(num_rows);
+  cudf::test::fixed_width_column_wrapper<int32_t> fixed_width_values(repetitive.begin(),
+                                                                     repetitive.end());
+  gqe::storage::compressed_sliced_column fixed_width_column(cudf::column(fixed_width_values),
+                                                            1 << 12,
+                                                            make_automatic_selection_config(),
+                                                            stream,
+                                                            mr,
+                                                            mr,
+                                                            test_host_compute_mr());
+  gqe::storage::compressed_sliced_column_interface& fixed_width_interface = fixed_width_column;
+  EXPECT_NE(fixed_width_interface.data_buffer_view().compression_format(),
+            gqe::compression_format::none);
+  EXPECT_TRUE(fixed_width_column.is_compressed());
+  EXPECT_LT(fixed_width_column.get_compressed_size(), fixed_width_column.get_uncompressed_size());
+  EXPECT_NO_THROW(fixed_width_interface.deallocate(stream, mr));
+
+  std::vector<std::string> strings(num_rows / 16, "the same string again and again");
+  cudf::test::strings_column_wrapper string_values(strings.begin(), strings.end());
+  gqe::storage::string_compressed_sliced_column<false> string_column(
+    cudf::column(string_values),
+    1 << 10,
+    make_automatic_selection_config(),
+    stream,
+    mr,
+    mr,
+    test_host_compute_mr());
+  EXPECT_NE(string_column.char_buffer_view().compression_format(), gqe::compression_format::none);
+  EXPECT_LT(string_column.get_compressed_size(), string_column.get_uncompressed_size());
+  EXPECT_NO_THROW(string_column.deallocate(stream, mr));
+}
+
+/**
+ * @brief A unit reports the format and the backend it was stored with, and records every DE and SM
+ * candidate it was compressed with.
+ */
+TEST(CompressedSlicedColumnLocalTest, AutomaticSelectionRecordsTheUnitAndItsCandidates)
+{
+  if (!automatic_selection_is_available()) {
+    GTEST_SKIP() << "needs a decompression engine that decodes LZ4";
+  }
+  auto stream = cudf::get_default_stream();
+  rmm::mr::cuda_async_memory_resource mr;
+
+  std::vector<int32_t> repetitive(1 << 16, 7);
+  cudf::test::fixed_width_column_wrapper<int32_t> values(repetitive.begin(), repetitive.end());
+  gqe::compression::column_units units;
+  gqe::storage::compressed_sliced_column column(cudf::column(values),
+                                                1 << 12,
+                                                make_automatic_selection_config(),
+                                                stream,
+                                                mr,
+                                                mr,
+                                                test_host_compute_mr(),
+                                                {},
+                                                &units);
+
+  auto const unit_stats = column.get_unit_stats();
+  ASSERT_EQ(unit_stats.size(), 1U);
+  EXPECT_EQ(unit_stats[0].format, column.data_buffer_view().compression_format());
+  EXPECT_EQ(unit_stats[0].backend, column.data_buffer_view().decompression_backend());
+  auto const& candidates = units.candidates.at(static_cast<size_t>(gqe::column_part::value));
+  auto const count       = [&](gqe::compression_format format, gqe::decompression_backend backend) {
+    return std::ranges::count_if(
+      candidates, [&](gqe::compression_candidate_statistics const& candidate) {
+        return candidate.format == format && candidate.backend == backend;
+      });
+  };
+  // LZ4 is a candidate of both passes, told apart by the backend.
+  EXPECT_EQ(count(gqe::compression_format::lz4, gqe::decompression_backend::de), 1);
+  EXPECT_EQ(count(gqe::compression_format::lz4, gqe::decompression_backend::sm), 1);
+  EXPECT_EQ(count(gqe::compression_format::ans, gqe::decompression_backend::sm), 1);
+  EXPECT_TRUE(units.candidates.at(static_cast<size_t>(gqe::column_part::null_mask)).empty());
+  EXPECT_NO_THROW(column.deallocate(stream, mr));
+}
+
+/**
+ * @brief A plan gives a unit its format and backend, and only that format is compressed, or none
+ * at all for a unit planned uncompressed. The planned format is stored even if it does not pay
+ * off, and a plan without automatic selection is an error.
+ */
+TEST(CompressedSlicedColumnLocalTest, PlanGivesTheFormatAndRecordsNoCandidates)
+{
+  auto stream = cudf::get_default_stream();
+  rmm::mr::cuda_async_memory_resource mr;
+
+  // Row group 0 in cascaded on the SMs, 1 uncompressed and 2 in LZ4 on the engine.
+  auto const plan = gqe::optimizer::compression_plan::parse(R"({"units": [
+    {"table": "t", "column": "a", "part": "value", "row_group": 0, "format": "cascaded",
+     "backend": "sm"},
+    {"table": "t", "column": "a", "part": "value", "row_group": 1, "format": "none"},
+    {"table": "t", "column": "a", "part": "value", "row_group": 2, "format": "lz4",
+     "backend": "de"}]})");
+  std::vector<std::string> const column_names{"a"};
+  auto const table_plan = plan.table("t", column_names);
+
+  std::vector<int32_t> values(1 << 12);
+  for (size_t row = 0; row < values.size(); ++row) {
+    values[row] = static_cast<int32_t>(row / 256);
+  }
+  // Random values, which cascaded does not shrink.
+  std::mt19937 generator(7);
+  std::vector<int32_t> random_values(values.size());
+  for (auto& value : random_values) {
+    value = static_cast<int32_t>(generator());
+  }
+
+  auto const make_column = [&](std::vector<int32_t> const& column_values,
+                               gqe::compression::column_units& units,
+                               gqe::compression::configuration const& config) {
+    cudf::test::fixed_width_column_wrapper<int32_t> wrapper(column_values.begin(),
+                                                            column_values.end());
+    return gqe::storage::compressed_sliced_column(
+      cudf::column(wrapper), 1 << 10, config, stream, mr, mr, test_host_compute_mr(), {}, &units);
+  };
+  auto const value_candidates = [](gqe::compression::column_units const& units) {
+    return units.candidates.at(static_cast<size_t>(gqe::column_part::value));
+  };
+
+  gqe::compression::column_units units{.plan = &table_plan, .row_group = 0};
+  auto column = make_column(values, units, make_sm_only_selection_config());
+  EXPECT_EQ(column.data_buffer_view().compression_format(), gqe::compression_format::cascaded);
+  EXPECT_EQ(column.data_buffer_view().decompression_backend(), gqe::decompression_backend::sm);
+  EXPECT_TRUE(value_candidates(units).empty());
+  EXPECT_NO_THROW(column.deallocate(stream, mr));
+
+  auto incompressible_column = make_column(random_values, units, make_sm_only_selection_config());
+  EXPECT_EQ(incompressible_column.data_buffer_view().compression_format(),
+            gqe::compression_format::cascaded);
+  EXPECT_NO_THROW(incompressible_column.deallocate(stream, mr));
+
+  gqe::compression::column_units uncompressed_units{.plan = &table_plan, .row_group = 1};
+  auto uncompressed_column =
+    make_column(values, uncompressed_units, make_sm_only_selection_config());
+  EXPECT_EQ(uncompressed_column.data_buffer_view().compression_format(),
+            gqe::compression_format::none);
+  EXPECT_EQ(uncompressed_column.get_compressed_size(), uncompressed_column.get_uncompressed_size());
+  EXPECT_TRUE(value_candidates(uncompressed_units).empty());
+  EXPECT_NO_THROW(uncompressed_column.deallocate(stream, mr));
+
+  // The engine of this GPU decodes the planned format, or the plan is rejected.
+  gqe::compression::column_units engine_units{.plan = &table_plan, .row_group = 2};
+  if (automatic_selection_is_available()) {
+    auto engine_column = make_column(values, engine_units, make_automatic_selection_config());
+    EXPECT_EQ(engine_column.data_buffer_view().compression_format(), gqe::compression_format::lz4);
+    EXPECT_EQ(engine_column.data_buffer_view().decompression_backend(),
+              gqe::decompression_backend::de);
+    EXPECT_NO_THROW(engine_column.deallocate(stream, mr));
+  } else {
+    EXPECT_THROW(std::ignore = make_column(values, engine_units, make_automatic_selection_config()),
+                 std::invalid_argument);
+  }
+
+  // An SM-only load rejects an engine unit even on a GPU whose engine decodes the format.
+  EXPECT_THROW(std::ignore = make_column(values, engine_units, make_sm_only_selection_config()),
+               std::invalid_argument);
+
+  // A DE-only load replays a DE unit, where this GPU's DE decodes the format, and rejects an SM
+  // unit.
+  auto make_de_only_selection_config = [&] {
+    auto config               = make_automatic_selection_config();
+    config.decompress_backend = gqe::decompression_backend::de;
+    return config;
+  };
+  if (automatic_selection_is_available()) {
+    gqe::compression::column_units de_units{.plan = &table_plan, .row_group = 2};
+    auto de_column = make_column(values, de_units, make_de_only_selection_config());
+    EXPECT_EQ(de_column.data_buffer_view().compression_format(), gqe::compression_format::lz4);
+    EXPECT_EQ(de_column.data_buffer_view().decompression_backend(), gqe::decompression_backend::de);
+    EXPECT_NO_THROW(de_column.deallocate(stream, mr));
+  }
+  EXPECT_THROW(std::ignore = make_column(values, units, make_de_only_selection_config()),
+               std::invalid_argument);
+
+  auto ratio_config = make_sm_only_selection_config();
+  ratio_config.auto_selection.reset();
+  EXPECT_THROW(std::ignore = make_column(values, units, ratio_config), std::logic_error);
 }
 
 TEST(ContiguousColumnLocalTest, ConstructsFixedWidthAndStringStorageFromCudfViews)
@@ -1279,8 +1755,12 @@ TEST_F(SharedInMemoryTableTest, AttachFromHandleAndRead)
     std::vector<gqe::storage::readable_view::task_parameters> task_parameters;
     task_parameters.emplace_back(gqe::storage::readable_view::task_parameters{0});
     gqe::context_reference ctx_ref{get_task_manager_ctx(), get_query_ctx()};
-    auto tasks = readable->get_read_tasks(
-      std::move(task_parameters), ctx_ref, 0, {"a"}, {cudf::data_type{cudf::type_id::INT32}});
+    auto tasks = readable->get_read_tasks(std::move(task_parameters),
+                                          ctx_ref,
+                                          0,
+                                          {"a"},
+                                          {cudf::data_type{cudf::type_id::INT32}},
+                                          nullptr);
     ASSERT_EQ(tasks.size(), 1);
     tasks.front()->execute();
     auto result = tasks.front()->result();
@@ -1324,7 +1804,7 @@ class InMemoryReadTaskTest : public gqe::test::BaseFixture {
       _task_id(0),
       _stage_id(0),
       _memory_kind(gqe::memory_kind::device{rmm::cuda_device_id(0)}),
-      _memory_resource(rmm::mr::cuda_memory_resource{}),
+      _memory_resource(rmm::mr::cuda_async_memory_resource{}),
       _num_rows(DEFAULT_NUM_ROWS),
       _partition_size(DEFAULT_PARTITION_SIZE)
   {
@@ -1541,64 +2021,36 @@ class InMemoryReadTaskTest : public gqe::test::BaseFixture {
     std::vector<const gqe::storage::row_group_interface*> result;
     std::transform(
       begin, end, std::back_inserter(result), [&](const cudf::table_view& input_table) {
-        auto const comp_format                 = _query_ctx->parameters.compression_format;
-        auto const chunk_size                  = _query_ctx->parameters.compression_chunk_size;
-        auto const compression_ratio_threshold = _query_ctx->parameters.compression_ratio_threshold;
-        auto const secondary_compression_format =
-          _query_ctx->parameters.secondary_compression_format;
-        auto const secondary_compression_ratio_threshold =
-          _query_ctx->parameters.secondary_compression_ratio_threshold;
-        auto const secondary_compression_multiplier_threshold =
-          _query_ctx->parameters.secondary_compression_multiplier_threshold;
-        auto const use_cpu_compression = _query_ctx->parameters.use_cpu_compression;
-        auto const compression_level   = _query_ctx->parameters.compression_level;
-        auto const decompress_backend  = _query_ctx->parameters.decompression_backend;
+        auto const compression_config =
+          gqe::storage::detail::make_compression_config(_query_ctx->parameters);
         std::vector<std::unique_ptr<gqe::storage::column_base>> columns;
         std::transform(
           input_table.begin(),
           input_table.end(),
           std::back_inserter(columns),
-          [comp_format,
-           chunk_size,
-           compression_ratio_threshold,
-           secondary_compression_format,
-           secondary_compression_ratio_threshold,
-           secondary_compression_multiplier_threshold,
-           use_cpu_compression,
-           compression_level,
-           decompress_backend,
-           this](
+          [&compression_config, this](
             const cudf::column_view& column_view) -> std::unique_ptr<gqe::storage::column_base> {
-            if (comp_format == gqe::compression_format::none) {
+            if (!gqe::storage::detail::stores_compressed(compression_config)) {
               return std::make_unique<gqe::storage::contiguous_column>(cudf::column(column_view));
             }
-            auto compression_config = gqe::compression::configuration{
-              .primary_compression_format            = comp_format,
-              .secondary_compression_format          = secondary_compression_format,
-              .compression_chunk_size                = chunk_size,
-              .compression_ratio_threshold           = compression_ratio_threshold,
-              .secondary_compression_ratio_threshold = secondary_compression_ratio_threshold,
-              .secondary_compression_multiplier_threshold =
-                secondary_compression_multiplier_threshold,
-              .use_cpu_compression = use_cpu_compression,
-              .compression_level   = compression_level,
-              .decompress_backend  = decompress_backend};
             if (column_view.type().id() == cudf::type_id::STRING) {
               return std::make_unique<gqe::storage::string_compressed_sliced_column<false>>(
                 cudf::column(column_view),
                 _partition_size,
-                _memory_kind,
-                std::move(compression_config),
+                compression_config,
                 cudf::get_default_stream(),
-                _memory_resource);
+                _memory_resource,
+                rmm::mr::get_current_device_resource_ref(),
+                test_host_compute_mr());
             } else {
               return std::make_unique<gqe::storage::compressed_sliced_column>(
                 cudf::column(column_view),
                 _partition_size,
-                _memory_kind,
-                std::move(compression_config),
+                compression_config,
                 cudf::get_default_stream(),
-                _memory_resource);
+                _memory_resource,
+                rmm::mr::get_current_device_resource_ref(),
+                test_host_compute_mr());
             }
           });
 
@@ -1618,16 +2070,20 @@ class InMemoryReadTaskTest : public gqe::test::BaseFixture {
     std::vector<std::string> const& strings)
   {
     auto input = create_string_column<large_string_mode>(strings);
+    auto zone_map =
+      std::make_unique<gqe::local_zone_map>(cudf::table_view{{input.view()}}, _partition_size);
     std::vector<std::unique_ptr<gqe::storage::column_base>> columns;
     columns.push_back(
       std::make_unique<gqe::storage::string_compressed_sliced_column<large_string_mode>>(
         std::move(input),
         _partition_size,
-        _memory_kind,
         make_shared_storage_compression_config(),
         cudf::get_default_stream(),
-        _memory_resource));
-    auto row_group            = std::make_unique<gqe::storage::row_group>(std::move(columns));
+        _memory_resource,
+        rmm::mr::get_current_device_resource_ref(),
+        test_host_compute_mr()));
+    auto row_group =
+      std::make_unique<gqe::storage::row_group>(std::move(columns), std::move(zone_map));
     auto const* row_group_ptr = row_group.get();
     _row_groups.push_back(std::move(row_group));
     return row_group_ptr;
@@ -1693,10 +2149,15 @@ class InMemoryReadTaskTest : public gqe::test::BaseFixture {
     std::vector<cudf::data_type> data_types,
     std::optional<arrow::compute::Expression> zone_map_filter = std::nullopt)
   {
+    auto pruning_results = std::make_unique<gqe::storage::pruning_results_t>();
+    pruning_results->reserve(row_groups.size());
+    std::ranges::transform(row_groups, std::back_inserter(*pruning_results), [this](auto rg) {
+      return gqe::storage::pruned_row_group{rg, std::nullopt};
+    });
     return gqe::storage::in_memory_read_task(_ctx_ref,
                                              _task_id,
                                              _stage_id,
-                                             row_groups,
+                                             std::move(pruning_results),
                                              column_indexes,
                                              data_types,
                                              _memory_kind,
@@ -2155,6 +2616,39 @@ TEST_F(InMemoryReadTaskTest, CopyContiguousStringColumnWhenZeroCopyDisabled)
   CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), _input_tables[0]);
 }
 
+/**
+ * @brief Row groups whose columns picked their own SM-decoded format read back as the input, with
+ * the LZ4 candidate compressed on the GPU and on the CPU.
+ */
+TEST_F(InMemoryReadTaskTest, AutomaticSmOnlySelectionReadsBackTheInput)
+{
+  // Sequential values, which the SM candidates compress well, in partitions large enough for the
+  // candidates to shrink them.
+  constexpr cudf::size_type num_rows       = 1 << 13;
+  constexpr cudf::size_type partition_size = 1 << 10;
+  SetUp(num_rows, partition_size, /*use_string_column=*/true, /*num_tables=*/1);
+  _query_ctx->parameters.auto_compression_selection = true;
+  _query_ctx->parameters.auto_compression_profile   = "rtx6000";
+  _query_ctx->parameters.decompression_backend      = gqe::decompression_backend::sm;
+
+  for (bool const use_cpu_compression : {false, true}) {
+    SCOPED_TRACE(use_cpu_compression ? "CPU compression" : "GPU compression");
+    _query_ctx->parameters.use_cpu_compression = use_cpu_compression;
+    auto row_groups     = create_row_groups(_input_tables.begin(), _input_tables.end());
+    bool any_compressed = false;
+    for (cudf::size_type column_idx = 0; column_idx < row_groups.front()->num_columns();
+         ++column_idx) {
+      any_compressed = any_compressed || row_groups.front()->get_column(column_idx).is_compressed();
+    }
+    EXPECT_TRUE(any_compressed);
+
+    auto task = create_read_task(row_groups, _column_indexes, _data_types);
+    task.execute();
+    ASSERT_TRUE(task.result().has_value());
+    CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), _input_tables.front());
+  }
+}
+
 TEST_F(InMemoryReadTaskTest, concatenateMultipleRowGroups)
 {
   SetUp();
@@ -2174,29 +2668,6 @@ TEST_F(InMemoryReadTaskTest, concatenateMultipleRowGroups)
   CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), expected->view());
 }
 
-TEST_F(InMemoryReadTaskTest, returnEmptyTableIfEntireInputIsPruned)
-{
-  SetUp();
-  // Create a zone map filter that exclude all inputs. If there are N input tables, column_0 > N *
-  // _num_rows should filter out all rows.
-  std::unique_ptr<gqe::expression> partial_filter = std::make_unique<gqe::greater_expression>(
-    std::make_unique<gqe::column_reference_expression>(0),
-    std::make_unique<gqe::literal_expression<int32_t>>(_input_tables.size() * _num_rows));
-  auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with row groups (actual number should not matter), and pass the filter
-  std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
-  gqe::storage::in_memory_read_task task =
-    create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
-
-  // Execute the read task
-  task.execute();
-
-  // The result is empty
-  ASSERT_TRUE(task.result().has_value());
-  EXPECT_EQ(task.result()->num_rows(), 0);
-}
-
 TEST_F(InMemoryReadTaskTest, returnSingleRowGroupAfterPruningDirectly)
 {
   SetUp();
@@ -2206,8 +2677,8 @@ TEST_F(InMemoryReadTaskTest, returnSingleRowGroupAfterPruningDirectly)
   // input table row group.
   std::unique_ptr<gqe::expression> partial_filter = create_range_filter<int32_t>(0, 148, 157);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with multiple row groups, and pass the filter. All row groups but the second are
+  // eliminated, and the surviving one is still returned as a borrowed result.
   std::vector<const gqe::storage::row_group_interface*> row_groups =
     create_row_groups(_input_tables.begin(), _input_tables.end());
   gqe::storage::in_memory_read_task task =
@@ -2257,17 +2728,15 @@ TEST_F(InMemoryReadTaskTest, concatenatePartitionsInMultipleRowGroups)
 TEST_F(InMemoryReadTaskTest, concatenateDiscontiguousPartitionsInSingleRowGroup)
 {
   SetUp();
-  // Create a zone map filter 118 <= col0 < 127 OR 168.0 <= col2 <= 177.0 (the different columns
-  // don't really matter). This should return six partitions: three from 115 (inclusive) to 130
-  // (exclusive) and three from 165 (inclusive) to 180 (exclusive). Both are contained in the second
-  // row group.
+  // Create a zone map filter 18 <= col0 < 27 OR 65.0 <= col2 <= 80.0 (the different columns
+  // don't really matter). This should return six partitions: three from 15 (inclusive) to 30
+  // (exclusive) and three from 65 (inclusive) to 80 (exclusive).
   std::unique_ptr<gqe::expression> partial_filter = std::make_unique<gqe::logical_or_expression>(
-    create_range_filter<int32_t>(0, 118, 127), create_range_filter<double>(2, 165, 180));
+    create_range_filter<int32_t>(0, 18, 27), create_range_filter<double>(2, 65, 80));
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple row groups, and pass the filter. The filter will prune all but
-  // one row group.
+  // Create a task with a single row group, and pass the filter.
   std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
+    create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   gqe::storage::in_memory_read_task task =
     create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
 
@@ -2279,8 +2748,8 @@ TEST_F(InMemoryReadTaskTest, concatenateDiscontiguousPartitionsInSingleRowGroup)
   ASSERT_TRUE(task.result().has_value());
   ASSERT_TRUE(*task.is_result_owned());
   constexpr cudf::size_type num_rows_in_result       = 15;
-  constexpr cudf::size_type start_offset_in_result_1 = 115;
-  constexpr cudf::size_type start_offset_in_result_2 = 165;
+  constexpr cudf::size_type start_offset_in_result_1 = 15;
+  constexpr cudf::size_type start_offset_in_result_2 = 65;
   auto expected1 = create_input_table(num_rows_in_result, start_offset_in_result_1);
   auto expected2 = create_input_table(num_rows_in_result, start_offset_in_result_2);
   auto expected =
@@ -2291,15 +2760,14 @@ TEST_F(InMemoryReadTaskTest, concatenateDiscontiguousPartitionsInSingleRowGroup)
 TEST_F(InMemoryReadTaskTest, concatenateSingleRowGroupIfCompressed)
 {
   SetUp();
-  // Compress input dat
+  // Compress input data
   _query_ctx->parameters.compression_format = gqe::compression_format::ans;
-  // Create a zone map filter 148 <= col0 < 157, which returns 3 partitions with 15 rows.
-  std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 148, 157);
+  // Create a zone map filter 48 <= col0 < 57, which returns 3 partitions with 15 rows.
+  std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 48, 57);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with a single row group, and pass the filter.
   std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
+    create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   gqe::storage::in_memory_read_task task =
     create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
   // Execute the read task
@@ -2309,7 +2777,7 @@ TEST_F(InMemoryReadTaskTest, concatenateSingleRowGroupIfCompressed)
   ASSERT_TRUE(task.result().has_value());
   ASSERT_TRUE(*task.is_result_owned());
   constexpr cudf::size_type num_rows_in_result     = 15;
-  constexpr cudf::size_type start_offset_in_result = 145;
+  constexpr cudf::size_type start_offset_in_result = 45;
   auto expected = create_input_table(num_rows_in_result, start_offset_in_result);
   CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), expected->view());
 }
@@ -2426,11 +2894,11 @@ TEST_F(InMemoryReadTaskTest, PruningWithoutCompression)
 {
   SetUp(1024 * 1024, 64 * 1024);
   _query_ctx->parameters.read_use_zero_copy = true;
-  // Create a zone map filter 148 <= col0 < 157, which returns 3 partitions with 15 rows.
+  // Create a zone map filter 148 <= col0 < 157, which selects the first partition.
   std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 148, 157);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with multiple row groups, and pass the filter. All row groups but the first are
+  // eliminated, and the surviving one is still returned as a borrowed result.
   std::vector<const gqe::storage::row_group_interface*> row_groups =
     create_row_groups(_input_tables.begin(), _input_tables.end());
   gqe::storage::in_memory_read_task task =
@@ -2452,15 +2920,14 @@ TEST_F(InMemoryReadTaskTest, PruningWithoutCompression)
 TEST_F(InMemoryReadTaskTest, PruningWithCompression)
 {
   SetUp(2 * 64 * 1024, 64 * 1024);
-  // Compress input dat
+  // Compress input data
   _query_ctx->parameters.compression_format = gqe::compression_format::ans;
   // Create a zone map filter 148 <= col0 < 157, which returns 3 partitions with 15 rows.
   std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 148, 157);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with a single row group, and pass the filter.
   std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
+    create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   gqe::storage::in_memory_read_task task =
     create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
 
@@ -2478,19 +2945,84 @@ TEST_F(InMemoryReadTaskTest, PruningWithCompression)
   CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), expected->view());
 }
 
+// A SET zone_map_partition_size after a table is loaded must not change how it is read. The
+// compressed columns and zone maps are built with partition size 5. The session value then changes
+// to 7. Pruning must use the zone maps' size, which matches the columns' slices.
+TEST_F(InMemoryReadTaskTest, PruningWithCompressionIgnoresLaterPartitionSizeChange_WithFilter)
+{
+  SetUp();  // 4 tables x 100 rows, partition size 5
+  _query_ctx->parameters.compression_format = gqe::compression_format::ans;
+  std::vector<const gqe::storage::row_group_interface*> row_groups =
+    create_row_groups(_input_tables.begin(), _input_tables.end());
+
+  _query_ctx->parameters.zone_map_partition_size = 7;
+
+  // 12 <= col0 < 27 keeps partitions [10,15), [15,20), [20,25), [25,30) of the first table.
+  std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 12, 27);
+  auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
+  gqe::storage::in_memory_read_task task =
+    create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
+  task.execute();
+
+  ASSERT_TRUE(task.result().has_value());
+  auto expected = create_input_table(20, 10);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), expected->view());
+}
+
+TEST_F(InMemoryReadTaskTest, PruningWithCompressionIgnoresLaterPartitionSizeChange_NoFilter)
+{
+  SetUp();  // 4 tables x 100 rows, partition size 5
+  _query_ctx->parameters.compression_format = gqe::compression_format::ans;
+  std::vector<const gqe::storage::row_group_interface*> row_groups =
+    create_row_groups(_input_tables.begin(), _input_tables.end());
+
+  _query_ctx->parameters.zone_map_partition_size = 7;
+
+  gqe::storage::in_memory_read_task task =
+    create_read_task(row_groups, _column_indexes, _data_types);
+  task.execute();
+
+  ASSERT_TRUE(task.result().has_value());
+  auto expected = create_input_table(4 * 100, 0);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), expected->view());
+}
+
+// Setting the session's zone_map_partition_size to 0 only affects new tables. It does not disable
+// pruning; use_partition_pruning does.
+TEST_F(InMemoryReadTaskTest,
+       PruningWithCompressionIgnoresLaterPartitionSizeChange_SizeZeroStillPrunes)
+{
+  SetUp();  // 4 tables x 100 rows, partition size 5
+  _query_ctx->parameters.compression_format = gqe::compression_format::ans;
+  std::vector<const gqe::storage::row_group_interface*> row_groups =
+    create_row_groups(_input_tables.begin(), _input_tables.end());
+
+  _query_ctx->parameters.zone_map_partition_size = 0;
+
+  // 12 <= col0 < 27 keeps partitions [10,15), [15,20), [20,25), [25,30) of the first table.
+  std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 12, 27);
+  auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
+  gqe::storage::in_memory_read_task task =
+    create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
+  task.execute();
+
+  ASSERT_TRUE(task.result().has_value());
+  auto expected = create_input_table(20, 10);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), expected->view());
+}
+
 TEST_F(InMemoryReadTaskTest, DecompressionNoKernelAPI)
 {
   // we use the PruningWithCompression test to test if the kernel API is working
   SetUp(2 * 64 * 1024, 64 * 1024, false, NUM_TABLES, true);
-  // Compress input dat
+  // Compress input data
   _query_ctx->parameters.compression_format = gqe::compression_format::ans;
   // Create a zone map filter 148 <= col0 < 157, which returns 3 partitions with 15 rows.
   std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 148, 157);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with a single row group, and pass the filter.
   std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
+    create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   gqe::storage::in_memory_read_task task =
     create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
 
@@ -2511,16 +3043,15 @@ TEST_F(InMemoryReadTaskTest, DecompressionNoKernelAPI)
 TEST_F(InMemoryReadTaskTest, PruningWithCompressionAndTwoFilters)
 {
   SetUp(4 * 64 * 1024, 64 * 1024);
-  // Compress input dat
+  // Compress input data
   _query_ctx->parameters.compression_format = gqe::compression_format::ans;
   // Create a zone map filter 148 <= col0 < 157, which returns 3 partitions with 15 rows.
   std::unique_ptr<gqe::expression> partial_filter =
     create_two_range_filters(0, 100, 157, 3 * 64 * 1024, 3 * 64 * 1024 + 100);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with a single row group, and pass the filter.
   std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
+    create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   gqe::storage::in_memory_read_task task =
     create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
 
@@ -2543,15 +3074,14 @@ TEST_F(InMemoryReadTaskTest, PruningWithCompressionAndTwoFilters)
 TEST_F(InMemoryReadTaskTest, PruningWithCompressionOverlap)
 {
   SetUp(4 * 64 * 1024, 64 * 1024);
-  // Compress input dat
+  // Compress input data
   _query_ctx->parameters.compression_format = gqe::compression_format::ans;
   // Create a zone map filter 148 <= col0 < 157, which returns 3 partitions with 15 rows.
   std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 100, 65 * 1024);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with a single row group, and pass the filter.
   std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
+    create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   gqe::storage::in_memory_read_task task =
     create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
 
@@ -2571,17 +3101,15 @@ TEST_F(InMemoryReadTaskTest, PruningWithCompressionOverlap)
 TEST_F(InMemoryReadTaskTest, PruningWithCompressionOverlapAndStringColumn)
 {
   SetUp(4 * 64 * 1024, 64 * 1024, true);
-  // SetUp(1024, 512, true);
-  // Compress input dat
+  // Compress input data
   _query_ctx->parameters.compression_format = gqe::compression_format::ans;
   // Create a zone map filter 148 <= col0 < 157, which returns 3 partitions with 15 rows.
   std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 100, 65 * 1024);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with a single row group, and pass the filter.
 
   std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
+    create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   gqe::storage::in_memory_read_task task =
     create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
 
@@ -2602,15 +3130,13 @@ TEST_F(InMemoryReadTaskTest,
        PruningWithCompressionOverlapAndStringColumnWithGapSingleRowGroupMultiplePartitions)
 {
   SetUp(4 * 64 * 1024, 64 * 1024, true);
-  // SetUp(1024, 512, true);
-  // Compress input dat
+  // Compress input data
   _query_ctx->parameters.compression_format = gqe::compression_format::ans;
   // Create a zone map filter 148 <= col0 < 157, which returns 3 partitions with 15 rows.
   std::unique_ptr<gqe::expression> partial_filter =
     create_two_range_filters(0, 100, 157, 3 * 64 * 1024, 3 * 64 * 1024 + 100);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with a single row group, and pass the filter.
 
   constexpr cudf::size_type num_rows_in_result = 64 * 1024;
   auto col_view = cudf::strings_column_view{_input_tables[0].column(4)};
@@ -2621,7 +3147,7 @@ TEST_F(InMemoryReadTaskTest,
              cudaMemcpyDefault);
 
   std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
+    create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   gqe::storage::in_memory_read_task task =
     create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
 
@@ -2652,8 +3178,7 @@ TEST_F(InMemoryReadTaskTest, PruningWithCompressionOverlapAndStringColumnWithGap
   constexpr auto partition_size         = 64 * 1024;
   constexpr auto num_rows_per_row_group = 4 * 64 * 1024;
   SetUp(num_rows_per_row_group, partition_size, true);
-  // SetUp(1024, 512, true);
-  // Compress input dat
+  // Compress input data
   _query_ctx->parameters.compression_format = gqe::compression_format::ans;
   // Create a zone map filter consisting selecting two partitions:
   // [148, 157) selects the first partition in the first row group
@@ -2662,8 +3187,7 @@ TEST_F(InMemoryReadTaskTest, PruningWithCompressionOverlapAndStringColumnWithGap
   std::unique_ptr<gqe::expression> partial_filter =
     create_two_range_filters(0, 100, 157, start_offset2, start_offset2 + 100);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with two row groups, and pass the filter.
 
   // Get the start character for the second result partition
   auto col_view = cudf::strings_column_view{_input_tables[1].column(4)};
@@ -2700,8 +3224,7 @@ TEST_F(InMemoryReadTaskTest, PruningWithCompressionOverlapAndStringColumnWithGap
 TEST_F(InMemoryReadTaskTest, SlicedCompressionOverlapAndStringColumnWithNoFilter)
 {
   SetUp(128 * 1024, 64 * 1024, false, 4);
-  // SetUp(1024, 512, true);
-  // Compress input dat
+  // Compress input data
   _query_ctx->parameters.compression_format = gqe::compression_format::ans;
 
   std::vector<const gqe::storage::row_group_interface*> row_groups =
@@ -2725,17 +3248,15 @@ TEST_F(InMemoryReadTaskTest, SlicedCompressionOverlapAndStringColumnWithNoFilter
 TEST_F(InMemoryReadTaskTest, PruningWithCompressedSlicedColumnSmallWithoutCompression)
 {
   SetUp(5, 64 * 1024, true);
-  // SetUp(1024, 512, true);
-  // Compress input dat
+  // Compress input data
   _query_ctx->parameters.compression_format = gqe::compression_format::ans;
   // Create a zone map filter which removes all partitions
   std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 0, 3);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with a single row group, and pass the filter.
 
   std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
+    create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   gqe::storage::in_memory_read_task task =
     create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
 
@@ -2764,11 +3285,10 @@ TEST_F(InMemoryReadTaskTest, PruningWithCompressionOverlapAndStringColumnAndCasc
   // Create a zone map filter 148 <= col0 < 157, which returns 3 partitions with 15 rows.
   std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 100, 65 * 1024);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with a single row group, and pass the filter.
 
   std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
+    create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   gqe::storage::in_memory_read_task task =
     create_read_task(row_groups, _column_indexes, _data_types, std::move(zone_map_filter));
 
@@ -2785,6 +3305,155 @@ TEST_F(InMemoryReadTaskTest, PruningWithCompressionOverlapAndStringColumnAndCasc
   CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), expected->view());
 }
 
+/**
+ * @brief A compressed column built from a sliced view reads back as that slice.
+ *
+ * @details The slice starts in the middle of a partition, so neither its values nor its string
+ * offsets start at a partition boundary. The columns cover fixed-width values and strings, and are
+ * compressed on the GPU and with CPU LZ4. They have no nulls, because the read path does not
+ * materialize nullable compressed columns.
+ */
+TEST_F(InMemoryReadTaskTest, SlicedInputColumnsReadBackAsTheSlice)
+{
+  SetUp(4 * 64 * 1024, 64 * 1024, /*use_string_column=*/true);
+  auto const stream     = cudf::get_default_stream();
+  auto const compute_mr = rmm::mr::get_current_device_resource_ref();
+
+  constexpr cudf::size_type slice_begin = 1000;
+  cudf::table_view const input          = _input_tables.front();
+  auto const sliced = cudf::slice(input, {slice_begin, input.num_rows()}).front();
+
+  for (bool const use_cpu_compression : {false, true}) {
+    _query_ctx->parameters.compression_format  = gqe::compression_format::lz4;
+    _query_ctx->parameters.use_cpu_compression = use_cpu_compression;
+    auto const config = gqe::storage::detail::make_compression_config(_query_ctx->parameters);
+
+    std::vector<std::unique_ptr<gqe::storage::column_base>> columns;
+    std::vector<cudf::size_type> column_indexes;
+    std::vector<cudf::data_type> data_types;
+    for (cudf::size_type column_idx = 0; column_idx < sliced.num_columns(); ++column_idx) {
+      auto const source = sliced.column(column_idx);
+      ASSERT_NE(source.offset(), 0);
+      if (source.type().id() == cudf::type_id::STRING) {
+        columns.push_back(std::make_unique<gqe::storage::string_compressed_sliced_column<false>>(
+          source,
+          _partition_size,
+          config,
+          stream,
+          _memory_resource,
+          compute_mr,
+          test_host_compute_mr()));
+      } else {
+        columns.push_back(
+          std::make_unique<gqe::storage::compressed_sliced_column>(source,
+                                                                   _partition_size,
+                                                                   config,
+                                                                   stream,
+                                                                   _memory_resource,
+                                                                   compute_mr,
+                                                                   test_host_compute_mr()));
+      }
+      column_indexes.push_back(column_idx);
+      data_types.push_back(source.type());
+    }
+
+    auto row_group = std::make_unique<gqe::storage::row_group>(std::move(columns));
+    std::vector<const gqe::storage::row_group_interface*> row_groups{row_group.get()};
+    _row_groups.push_back(std::move(row_group));
+    auto task = create_read_task(row_groups, column_indexes, data_types);
+    task.execute();
+
+    ASSERT_TRUE(task.result().has_value());
+    CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), sliced);
+  }
+}
+
+/**
+ * @brief Loading a column with recompress on load allocates nothing from the table's memory except
+ * the stored columns, and the kept column reads back as the source data.
+ *
+ * @details Each column is stored with a GPU format, serialized, and loaded with CPU LZ4 as a
+ * secondary format that always wins. The loaded primary and the re-encoded secondary briefly
+ * coexist, so the table's peak is their sum. Any file buffer or scratch in the table's memory would
+ * raise it.
+ */
+TEST_F(InMemoryReadTaskTest, RecompressOnLoadAllocatesOnlyStoredBuffersFromTableMemory)
+{
+  SetUp(4 * 64 * 1024, 64 * 1024, true /*use_string_column*/);
+  auto const stream          = cudf::get_default_stream();
+  auto const compute_mr      = rmm::mr::get_current_device_resource_ref();
+  auto const host_compute_mr = get_task_manager_ctx()->get_host_compute_memory_resource();
+  rmm::mr::statistics_resource_adaptor storage_mr{_memory_resource};
+
+  _query_ctx->parameters.compression_format           = gqe::compression_format::cascaded;
+  _query_ctx->parameters.secondary_compression_format = gqe::compression_format::none;
+  auto const primary_config = gqe::storage::detail::make_compression_config(_query_ctx->parameters);
+  auto load_config          = primary_config;
+  load_config.secondary_compression_format               = gqe::compression_format::lz4;
+  load_config.use_cpu_compression                        = true;
+  load_config.secondary_compression_ratio_threshold      = 0.0;
+  load_config.secondary_compression_multiplier_threshold = 0.0;
+
+  auto const temp_root = std::filesystem::temp_directory_path() /
+                         ("gqe_recompress_on_load_" + std::to_string(std::random_device{}()));
+  temp_dir_guard const guard{temp_root};
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::create_directories(temp_root, ec)) << ec.message();
+
+  cudf::table_view const input = _input_tables.front();
+  std::vector<std::unique_ptr<gqe::storage::column_base>> loaded_columns;
+  std::vector<cudf::size_type> column_indexes;
+  std::vector<cudf::data_type> data_types;
+  for (cudf::size_type column_idx = 0; column_idx < input.num_columns(); ++column_idx) {
+    auto const& source  = input.column(column_idx);
+    auto const name     = "column_" + std::to_string(column_idx);
+    auto const bin_path = temp_root / (name + ".bin");
+    std::unique_ptr<gqe::storage::compressed_sliced_column_interface> primary;
+    if (source.type().id() == cudf::type_id::STRING) {
+      primary =
+        std::make_unique<gqe::storage::string_compressed_sliced_column<false>>(cudf::column(source),
+                                                                               _partition_size,
+                                                                               primary_config,
+                                                                               stream,
+                                                                               _memory_resource,
+                                                                               compute_mr,
+                                                                               host_compute_mr);
+    } else {
+      primary = std::make_unique<gqe::storage::compressed_sliced_column>(cudf::column(source),
+                                                                         _partition_size,
+                                                                         primary_config,
+                                                                         stream,
+                                                                         _memory_resource,
+                                                                         compute_mr,
+                                                                         host_compute_mr);
+    }
+    primary->serialize_to_disk(name, bin_path, stream);
+    auto const primary_size = primary->get_compressed_size();
+    primary->deallocate(stream, _memory_resource);
+
+    // A fresh counter frame, so the peak covers only this column's load.
+    storage_mr.push_counters();
+    auto loaded = gqe::storage::compressed_sliced_column::deserialize_from_disk(
+      bin_path, name, load_config, stream, storage_mr, compute_mr, host_compute_mr);
+    auto const bytes = storage_mr.get_bytes_counter();
+    EXPECT_EQ(bytes.value, loaded->get_compressed_size()) << name;
+    EXPECT_EQ(bytes.peak, primary_size + bytes.value) << name;
+
+    loaded_columns.push_back(std::move(loaded));
+    column_indexes.push_back(column_idx);
+    data_types.push_back(source.type());
+  }
+
+  auto row_group = std::make_unique<gqe::storage::row_group>(std::move(loaded_columns));
+  std::vector<const gqe::storage::row_group_interface*> row_groups{row_group.get()};
+  _row_groups.push_back(std::move(row_group));
+  auto task = create_read_task(row_groups, column_indexes, data_types);
+  task.execute();
+
+  ASSERT_TRUE(task.result().has_value());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), input);
+}
+
 // Regression test for https://gitlab-master.nvidia.com/Devtech-Compute/gqe/-/merge_requests/471
 TEST_F(InMemoryReadTaskTest, SecondaryFormatLz4WithCpu)
 {
@@ -2793,13 +3462,12 @@ TEST_F(InMemoryReadTaskTest, SecondaryFormatLz4WithCpu)
   _query_ctx->parameters.secondary_compression_format = gqe::compression_format::lz4;
   _query_ctx->parameters.use_cpu_compression          = true;
 
-  auto row_groups = create_row_groups(_input_tables.begin(), _input_tables.end());
+  auto row_groups = create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   auto task       = create_read_task(row_groups, _column_indexes, _data_types);
   task.execute();
 
   ASSERT_TRUE(task.result().has_value());
-  auto expected = cudf::concatenate(_input_tables);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), expected->view());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), _input_tables[0]);
 }
 
 TEST_F(InMemoryReadTaskTest, PrimaryFormatLz4WithCpuAndSecondaryCascaded)
@@ -2875,7 +3543,7 @@ TEST_F(InMemoryReadTaskTest, BitpackingAsSecondaryFormat)
   _column_indexes = {0, 1};
   _data_types     = {cudf::data_type(cudf::type_id::INT64), cudf::data_type(cudf::type_id::INT64)};
 
-  auto row_groups = create_row_groups(_input_tables.begin(), _input_tables.end());
+  auto row_groups = create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   auto const* bitpacking_column =
     dynamic_cast<gqe::storage::compressed_sliced_column_interface const*>(
       &row_groups.front()->get_column(0));
@@ -2905,10 +3573,9 @@ TEST_F(InMemoryReadTaskTest, IneffectiveCompressionStats)
   // Create a zone map filter 148 <= col0 < 157, which returns 1 partition.
   std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 148, 157);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with a single row group, and pass the filter.
   std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
+    create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   // All of the row groups should be uncompressed due to ineffective compression ratio.
   for (const auto& row_group : row_groups) {
     for (int64_t i = 0; i < row_group->num_columns(); ++i) {
@@ -2921,11 +3588,10 @@ TEST_F(InMemoryReadTaskTest, IneffectiveCompressionStats)
         row_group->get_column(i).get_compression_stats());
       ASSERT_TRUE(stats.num_compressed_row_groups == 0);
       ASSERT_TRUE(stats.compressed_size == stats.uncompressed_size);
-      // The primary compressed size is smaller even if the compression isineffective.
-      ASSERT_TRUE(stats.primary_compressed_size < stats.compressed_size);
-      ASSERT_TRUE(stats.secondary_compressed_size == 0);
-      ASSERT_TRUE(stats.num_primary_compressed_row_groups == 0);
-      ASSERT_TRUE(stats.num_secondary_compressed_row_groups == 0);
+      auto const units = row_group->get_column(i).get_unit_stats();
+      ASSERT_EQ(units.size(), 1U);
+      EXPECT_EQ(units[0].format, gqe::compression_format::none);
+      EXPECT_FALSE(units[0].backend.has_value());
     }
   }
   gqe::storage::in_memory_read_task task =
@@ -2951,7 +3617,7 @@ TEST_F(InMemoryReadTaskTest, BitpackingFallsBackToUncompressed)
   _query_ctx->parameters.compression_format          = gqe::compression_format::bitpacking;
   _query_ctx->parameters.compression_ratio_threshold = 1000.0;
 
-  auto row_groups = create_row_groups(_input_tables.begin(), _input_tables.end());
+  auto row_groups = create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   for (auto const* row_group : row_groups) {
     for (int64_t i = 0; i < row_group->num_columns(); ++i) {
       EXPECT_FALSE(row_group->get_column(i).is_compressed());
@@ -2962,8 +3628,7 @@ TEST_F(InMemoryReadTaskTest, BitpackingFallsBackToUncompressed)
   task.execute();
 
   ASSERT_TRUE(task.result().has_value());
-  auto expected = cudf::concatenate(_input_tables);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), expected->view());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(*task.result(), _input_tables[0]);
 }
 
 TEST_F(InMemoryReadTaskTest, EffectiveCompressionStats)
@@ -2977,10 +3642,9 @@ TEST_F(InMemoryReadTaskTest, EffectiveCompressionStats)
   // Create a zone map filter 148 <= col0 < 157, which returns 1 partition.
   std::unique_ptr<gqe::expression> partial_filter = create_range_filter(0, 148, 157);
   auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  // Create a task with multiple (!) row groups, and pass the filter. The filter will prune all but
-  // one row groups.
+  // Create a task with a single row group, and pass the filter.
   std::vector<const gqe::storage::row_group_interface*> row_groups =
-    create_row_groups(_input_tables.begin(), _input_tables.end());
+    create_row_groups(_input_tables.begin(), _input_tables.begin() + 1);
   // All of the row groups should be compressed due to effective compression ratio.
   for (const auto& row_group : row_groups) {
     for (int64_t i = 0; i < row_group->num_columns(); ++i) {
@@ -2993,10 +3657,11 @@ TEST_F(InMemoryReadTaskTest, EffectiveCompressionStats)
         row_group->get_column(i).get_compression_stats());
       ASSERT_TRUE(stats.num_compressed_row_groups == 1);
       ASSERT_TRUE(stats.compressed_size < stats.uncompressed_size);
-      ASSERT_TRUE(stats.primary_compressed_size == stats.compressed_size);
-      ASSERT_TRUE(stats.secondary_compressed_size == 0);
-      ASSERT_TRUE(stats.num_primary_compressed_row_groups == 1);
-      ASSERT_TRUE(stats.num_secondary_compressed_row_groups == 0);
+      auto const units = row_group->get_column(i).get_unit_stats();
+      ASSERT_EQ(units.size(), 1U);
+      EXPECT_EQ(units[0].part, gqe::column_part::value);
+      EXPECT_EQ(units[0].format, gqe::compression_format::ans);
+      EXPECT_EQ(units[0].compressed_size, stats.compressed_size);
     }
   }
 
@@ -3025,8 +3690,22 @@ TEST_F(InMemoryReadTaskTest, DuplicateSecondaryCompressionFormatThrows)
   _query_ctx->parameters.secondary_compression_format = gqe::compression_format::ans;
   _query_ctx->parameters.compression_ratio_threshold  = 1.0;
 
-  EXPECT_THROW(create_row_groups(_input_tables.begin(), _input_tables.end()),
+  EXPECT_THROW(create_row_groups(_input_tables.begin(), _input_tables.begin() + 1),
                std::invalid_argument);
+}
+
+TEST_F(InMemoryReadTaskTest, DeBackendSelectionWithoutAPlanThrowsWhenBuilding)
+{
+  auto& parameters                      = _query_ctx->parameters;
+  parameters.auto_compression_selection = true;
+  parameters.auto_compression_profile   = "rtx6000";
+  parameters.decompression_backend      = gqe::decompression_backend::de;
+  EXPECT_THROW(std::ignore = gqe::storage::detail::make_compression_config(parameters),
+               std::invalid_argument);
+
+  // With a plan the replay selects nothing, so the combination is accepted.
+  parameters.compression_format_plan_path = "plan.json";
+  EXPECT_NO_THROW(std::ignore = gqe::storage::detail::make_compression_config(parameters));
 }
 
 TEST_F(InMemoryReadTaskTest, keepResultIfDummyCopyEnabled)

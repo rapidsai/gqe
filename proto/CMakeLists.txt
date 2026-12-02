@@ -21,6 +21,7 @@ set(PROTO_FILES
     result.proto
     data_type.proto
     type_id.proto
+    compression_plan.proto
     ddl_extension.proto
     expression.proto
     gqe_in_memory_tables.proto

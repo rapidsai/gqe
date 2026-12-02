@@ -148,7 +148,6 @@ void throw_shared_memory_unrecoverable(std::string_view operation,
     std::format("Shared memory is unrecoverable: {}", message));
 }
 
-#ifdef GQE_ENABLE_FAULT_INJECTION
 namespace detail {
 
 void reset_shared_memory_poisoned_for_testing() noexcept
@@ -162,6 +161,5 @@ void reset_shared_memory_poisoned_for_testing() noexcept
 }
 
 }  // namespace detail
-#endif
 
 }  // namespace gqe

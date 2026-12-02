@@ -33,6 +33,7 @@
 #include <cudf_test/table_utilities.hpp>
 #include <gtest/gtest.h>
 
+#include <cuda/memory_pool>
 #include <cudf/concatenate.hpp>
 #include <cudf/unary.hpp>
 #include <rmm/cuda_device.hpp>
@@ -51,6 +52,13 @@
 #include <tuple>
 #include <utility>
 #include <vector>
+
+namespace {
+
+/** @brief Host compute memory for these tests: CCCL's pinned pool, which frees in stream order. */
+rmm::device_async_resource_ref test_host_compute_mr() { return cuda::pinned_default_memory_pool(); }
+
+}  // namespace
 
 namespace {
 
@@ -171,10 +179,11 @@ class OneshotInMemoryReaderTest : public gqe::test::BaseFixture {
     columns.push_back(std::make_unique<gqe::storage::compressed_sliced_column>(
       std::move(*cudf_column),
       32,
-      gqe::memory_kind::device{rmm::get_current_cuda_device()},
       std::move(compression_config),
       cudf::get_default_stream(),
-      rmm::mr::get_current_device_resource_ref()));
+      rmm::mr::get_current_device_resource_ref(),
+      rmm::mr::get_current_device_resource_ref(),
+      test_host_compute_mr()));
     row_groups.emplace_back(std::move(columns));
   }
 
@@ -191,23 +200,6 @@ class OneshotInMemoryReaderTest : public gqe::test::BaseFixture {
       append_row_group(row_groups, {std::move(values)});
     }
     return {std::move(row_groups), std::move(all_values)};
-  }
-
-  // A one-row-group table holding {1, 2, 3} in managed memory. `mr` must outlive the table.
-  std::unique_ptr<gqe::storage::in_memory_table> make_managed_table(
-    rmm::mr::managed_memory_resource& mr)
-  {
-    auto table = std::make_unique<gqe::storage::in_memory_table>(
-      gqe::memory_kind::managed{},
-      std::vector<std::string>{"value"},
-      std::vector<cudf::data_type>{cudf::data_type{cudf::type_id::INT32}},
-      get_task_manager_ctx());
-    cudf::test::fixed_width_column_wrapper<int32_t> input({1, 2, 3});
-    std::vector<std::unique_ptr<gqe::storage::column_base>> columns;
-    columns.push_back(std::make_unique<gqe::storage::contiguous_column>(
-      std::move(*input.release()), cudf::get_default_stream(), mr));
-    table->get_row_group_appender()(gqe::storage::row_group{std::move(columns)});
-    return table;
   }
 };
 
@@ -398,16 +390,11 @@ TEST_F(OneshotInMemoryReaderTest, ReadableViewConstructsOneshotTaskWithProjectio
   auto filter = std::make_unique<gqe::greater_expression>(
     std::make_unique<gqe::column_reference_expression>(0),
     std::make_unique<gqe::literal_expression<int32_t>>(15));
-  auto task = table.readable_view()
-                ->get_read_pipeline(
-                  gqe::source_reader_type::oneshot,
-                  "t",
-                  nullptr,
-                  {"projected", "value"},
-                  {cudf::data_type{cudf::type_id::INT32}, cudf::data_type{cudf::type_id::INT32}},
-                  std::nullopt,
-                  std::move(filter))
-                .source;
+  auto task = table.readable_view()->get_iterate_task(
+    {"projected", "value"},
+    {cudf::data_type{cudf::type_id::INT32}, cudf::data_type{cudf::type_id::INT32}},
+    std::nullopt,
+    std::move(filter));
   ASSERT_NE(dynamic_cast<gqe::storage::oneshot_in_memory_read_task*>(task.get()), nullptr);
   auto output       = execute_once(*task, ctx_ref());
   auto output_table = gqe::qep::to_table_view(output);
@@ -422,13 +409,18 @@ TEST_F(OneshotInMemoryReaderTest, ReadableViewConstructsOneshotTaskWithProjectio
 TEST_F(OneshotInMemoryReaderTest, ReadsManagedMemoryThroughSplitsAndClones)
 {
   auto const column_type = cudf::data_type{cudf::type_id::INT32};
+  auto const stream      = cudf::get_default_stream();
   rmm::mr::managed_memory_resource managed_mr;
-  auto table = make_managed_table(managed_mr);
+  gqe::storage::in_memory_table table{
+    gqe::memory_kind::managed{}, {"value"}, {column_type}, get_task_manager_ctx()};
 
-  auto source =
-    table->readable_view()
-      ->get_read_pipeline(gqe::source_reader_type::oneshot, "t", nullptr, {"value"}, {column_type})
-      .source;
+  cudf::test::fixed_width_column_wrapper<int32_t> input({1, 2, 3});
+  std::vector<std::unique_ptr<gqe::storage::column_base>> columns;
+  columns.push_back(std::make_unique<gqe::storage::contiguous_column>(
+    std::move(*input.release()), stream, managed_mr));
+  table.get_row_group_appender()(gqe::storage::row_group{std::move(columns)});
+
+  auto source = table.readable_view()->get_iterate_task({"value"}, {column_type});
   auto output = execute_once(*source, ctx_ref());
   auto actual = gqe::qep::to_table_view(output);
   ASSERT_TRUE(actual);
@@ -447,18 +439,6 @@ TEST_F(OneshotInMemoryReaderTest, ReadsManagedMemoryThroughSplitsAndClones)
   }
 }
 
-TEST_F(OneshotInMemoryReaderTest, ChunkedAndDeferredReadersRejectManagedMemory)
-{
-  auto const column_type = cudf::data_type{cudf::type_id::INT32};
-  rmm::mr::managed_memory_resource managed_mr;
-  auto table = make_managed_table(managed_mr);
-  for (auto reader : {gqe::source_reader_type::chunked, gqe::source_reader_type::deferred}) {
-    EXPECT_THROW(std::ignore = table->readable_view()->get_read_pipeline(
-                   reader, "t", nullptr, {"value"}, {column_type}),
-                 std::invalid_argument);
-  }
-}
-
 TEST_F(OneshotInMemoryReaderTest, ReadableViewValidatesArguments)
 {
   gqe::storage::in_memory_table table{gqe::memory_kind::device{rmm::get_current_cuda_device()},
@@ -466,31 +446,20 @@ TEST_F(OneshotInMemoryReaderTest, ReadableViewValidatesArguments)
                                       {cudf::data_type{cudf::type_id::INT32}},
                                       get_task_manager_ctx()};
 
-  EXPECT_THROW(std::ignore = table.readable_view()->get_read_pipeline(
-                 gqe::source_reader_type::oneshot, "t", nullptr, {"value"}, {}),
+  EXPECT_THROW(std::ignore = table.readable_view()->get_iterate_task({"value"}, {}),
                std::length_error);
-  EXPECT_THROW(
-    std::ignore = table.readable_view()->get_read_pipeline(gqe::source_reader_type::oneshot,
-                                                           "t",
-                                                           nullptr,
-                                                           {"missing"},
-                                                           {cudf::data_type{cudf::type_id::INT32}}),
-    std::out_of_range);
-  EXPECT_THROW(
-    std::ignore = table.readable_view()->get_read_pipeline(gqe::source_reader_type::oneshot,
-                                                           "t",
-                                                           nullptr,
-                                                           {"value"},
-                                                           {cudf::data_type{cudf::type_id::INT32}},
-                                                           cudf::size_type{0}),
-    std::logic_error);
+  EXPECT_THROW(std::ignore = table.readable_view()->get_iterate_task(
+                 {"missing"}, {cudf::data_type{cudf::type_id::INT32}}),
+               std::out_of_range);
+  EXPECT_THROW(std::ignore = table.readable_view()->get_iterate_task(
+                 {"value"}, {cudf::data_type{cudf::type_id::INT32}}, cudf::size_type{0}),
+               std::logic_error);
 
   auto filter = std::make_unique<gqe::greater_expression>(
     std::make_unique<gqe::column_reference_expression>(0),
     std::make_unique<gqe::literal_expression<int32_t>>(0));
   EXPECT_THROW(
-    std::ignore = table.readable_view()->get_read_pipeline(
-      gqe::source_reader_type::oneshot, "t", nullptr, {}, {}, std::nullopt, std::move(filter)),
+    std::ignore = table.readable_view()->get_iterate_task({}, {}, std::nullopt, std::move(filter)),
     std::invalid_argument);
 }
 
@@ -547,7 +516,6 @@ TEST_F(OneshotInMemoryReaderTest, ReadsCompressedStringsWithMixedOffsetWidths)
                                     .use_cpu_compression                        = false,
                                     .compression_level                          = 0};
   auto const partition_size = get_query_ctx()->parameters.zone_map_partition_size;
-  auto const device         = gqe::memory_kind::device{rmm::get_current_cuda_device()};
   auto const stream_handle  = gqe::query_stream::default_stream();
   auto const stream         = stream_handle.ref();
   auto const mr             = rmm::mr::get_current_device_resource_ref();
@@ -567,11 +535,17 @@ TEST_F(OneshotInMemoryReaderTest, ReadsCompressedStringsWithMixedOffsetWidths)
   row_group_storage row_groups;
   std::vector<std::unique_ptr<gqe::storage::column_base>> large_columns;
   large_columns.push_back(std::make_unique<gqe::storage::string_compressed_sliced_column<true>>(
-    std::move(large_column), partition_size, device, config, stream, mr));
+    std::move(large_column), partition_size, config, stream, mr, mr, test_host_compute_mr()));
   row_groups.emplace_back(std::move(large_columns));
   std::vector<std::unique_ptr<gqe::storage::column_base>> regular_columns;
   regular_columns.push_back(std::make_unique<gqe::storage::string_compressed_sliced_column<false>>(
-    std::move(*regular_input.release()), partition_size, device, config, stream, mr));
+    std::move(*regular_input.release()),
+    partition_size,
+    config,
+    stream,
+    mr,
+    mr,
+    test_host_compute_mr()));
   row_groups.emplace_back(std::move(regular_columns));
 
   gqe::storage::oneshot_in_memory_read_task task{

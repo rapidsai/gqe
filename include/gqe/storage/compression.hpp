@@ -17,6 +17,8 @@
 
 #pragma once
 
+#include <gqe/optimizer/compression_cost_model.hpp>
+#include <gqe/optimizer/compression_plan.hpp>
 #include <gqe/types.hpp>
 
 #include <cuda/stream>
@@ -24,6 +26,8 @@
 #include <nvcomp/shared_types.h>
 #include <rmm/device_buffer.hpp>
 
+#include <array>
+#include <optional>
 #include <vector>
 
 namespace gqe {
@@ -42,7 +46,60 @@ struct configuration {
   bool use_cpu_compression;
   int compression_level;
   gqe::decompression_backend decompress_backend{gqe::decompression_backend::auto_};
+
+  /// Cost-model inputs of automatic selection, which is on exactly when this is set.
+  std::optional<optimizer::cost_parameters> auto_selection{};
+
+  /// Formats of the SM pass of automatic selection. When any is set, `compress_batch` keeps the
+  /// one with the lowest estimated time and ignores the primary and secondary formats.
+  optimizer::sm_format_set sm_candidates{};
+
+  /// Formats of the DE pass of automatic selection, used like `sm_candidates`.
+  optimizer::de_format_set de_candidates{};
 };
+
+/**
+ * @brief The plan and the candidates of the compression units of one column of one row group.
+ *
+ * @details Compression asks `plan` for the format of every part it compresses and records in
+ * `candidates` the formats it compressed each part with.
+ */
+struct column_units {
+  /// The plan of the table, or null when automatic selection chooses.
+  optimizer::table_compression_plan const* plan = nullptr;
+  size_t column_position = 0;  ///< Position of the column among the written columns.
+  size_t row_group       = 0;  ///< Position of the row group among those of the write.
+
+  /// The candidates of each part, indexed by `column_part`.
+  std::array<std::vector<compression_candidate_statistics>, num_column_parts> candidates;
+};
+
+/**
+ * @brief The backend a stored buffer decodes on.
+ *
+ * @details A device whose engine cannot decode the format decodes on the SMs. Otherwise a buffer
+ * decodes on the backend automatic selection chose its format for, and a buffer without one on the
+ * configured backend.
+ *
+ * @param decompression_backend The backend recorded with the buffer, `auto_` when none was.
+ * @param engine_decodes_format Whether this device's decompression engine decodes the format.
+ */
+[[nodiscard]] constexpr gqe::decompression_backend select_decompression_backend(
+  configuration const& config,
+  gqe::decompression_backend decompression_backend,
+  bool engine_decodes_format)
+{
+  if (!engine_decodes_format) { return gqe::decompression_backend::sm; }
+  if (decompression_backend != gqe::decompression_backend::auto_) { return decompression_backend; }
+  return config.decompress_backend;
+}
+
+/// The backend a stored buffer of @p format with the recorded @p decompression_backend decodes on,
+/// on the current device. See `select_decompression_backend`.
+[[nodiscard]] gqe::decompression_backend effective_decompression_backend(
+  configuration const& config,
+  gqe::decompression_backend decompression_backend,
+  gqe::compression_format format);
 
 /**
  * @brief Function to perform decompression of a batch of compressed buffers
@@ -54,6 +111,7 @@ struct configuration {
  * @param[in] host_compressed A copy of device_compressed available to host
  * @param[in] batch_count the number of compressed batches to decompress
  * @param[in] compression_format The compression format used for the compressed buffers.
+ * @param[in] decompression_backend The backend recorded with the buffers, `auto_` when none was.
  * @param[in] stream Stream to use for decompression
  * @param[in] mr Memory resource to use for decompression
  *
@@ -67,8 +125,27 @@ void decompress_batch(configuration const& config,
                       const uint8_t* const* host_compressed,
                       const size_t batch_count,
                       gqe::compression_format compression_format,
+                      gqe::decompression_backend decompression_backend,
                       cuda::stream_ref stream,
                       rmm::device_async_resource_ref mr);
+
+/// Whether @p config is a pass of automatic selection, which has candidates to keep the fastest
+/// of, rather than a pass of the ratio policy.
+[[nodiscard]] bool is_selection_pass(configuration const& config);
+
+/**
+ * @brief Whether a `compress_batch` pass under @p config stages its input and output in host
+ * memory instead of device memory.
+ *
+ * @details
+ * - A ratio-policy pass whose every format compresses on the CPU works in host memory, which the
+ *   CPU compressor reads and writes directly.
+ * - A pass with a format that compresses on the GPU works in device memory, because the GPU cannot
+ *   read pageable memory without HMM or ATS. Its CPU formats copy through the host.
+ * - A pass of automatic selection always works in device memory.
+ */
+[[nodiscard]] bool stages_in_host_memory(configuration const& config,
+                                         bool try_secondary_compression);
 
 /**
  * @brief Function to perform compression of a batch of uncompressed buffers
@@ -80,14 +157,17 @@ void decompress_batch(configuration const& config,
  * indicates uncompressed output.
  * @param[out] compressed_size Total size of the compressed column in bytes
  * @param[out] uncompressed_size Total size of the uncompressed column in bytes
- * @param[out] primary_compressed_size Total size of the primary compressed column in bytes
- * @param[out] secondary_compressed_size Total size of the secondary compressed column in bytes
+ * @param[out] candidates Every format the column was compressed with and its total size, appended
+ * in the order they were tried
  * @param[out] compressed_sizes Vector of sizes of the compressed buffers
  * @param[in] memory_kind Memory kind of the column being compressed
  * @param[in] try_secondary_compression Boolean flag that stores whether to try secondary
- * compression
+ * compression. Ignored in a pass of automatic selection.
  * @param[in] stream Stream to use for compression
  * @param[in] mr Memory resource to use for compression
+ * @return The compressed buffers, or the uncompressed input buffers if no format was kept. Each
+ * buffer's `size()` is its compressed size. Its capacity may stay at the format's worst-case output
+ * size.
  */
 std::vector<rmm::device_buffer> compress_batch(
   configuration const& config,
@@ -96,8 +176,7 @@ std::vector<rmm::device_buffer> compress_batch(
   gqe::compression_format& selected_format,
   size_t& compressed_size,
   size_t& uncompressed_size,
-  size_t& primary_compressed_size,
-  size_t& secondary_compressed_size,
+  std::vector<compression_candidate_statistics>& candidates,
   std::vector<cudf::size_type>& compressed_sizes,
   memory_kind::type memory_kind,
   bool try_secondary_compression,

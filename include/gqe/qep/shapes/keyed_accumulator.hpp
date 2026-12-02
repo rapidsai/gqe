@@ -85,8 +85,7 @@ class keyed_accumulator_storage {
  *    with a key, and **filled** from then on. The empty-slot sentinel is the key type's
  *    maximum value.
  *  - *Value-validity storage*: one byte per slot, set when the slot's group has combined at
- *    least one non-null value. Empty for aggregations whose result is never null: counts, and
- *    aggregations over a value column declared NOT NULL.
+ *    least one non-null value. Empty for aggregations whose result is never null (counts).
  *  - *Wrap-counter storage*: one `int64_t` per slot, holding the high part of the split
  *    DECIMAL128 SUM. Empty for every other accumulator.
  *  - *Control storage*, in order:

@@ -52,15 +52,10 @@ struct nvshmem_peer_result {
  * collective) and collects the PGAS base pointers and task-migration gRPC
  * addresses from each rank.
  *
- * Fails fast. When one rank fails, the other ranks cannot finish the collective, so this cancels
- * their RPCs and throws the first failure at once, instead of waiting for each rank's own 180 s
- * deadline in turn. The ranks may still be running their initialization afterwards, and the caller
- * must terminate the group.
- *
  * @param channels gRPC channels to all task managers, indexed by rank.
  * @param uid_bytes The 128-byte unique ID from @ref generate_nvshmem_uid.
  * @return Per-rank results with PGAS pointers and gRPC addresses.
- * @throws std::runtime_error with the first failure if any RPC fails.
+ * @throws std::runtime_error if any RPC fails.
  */
 [[nodiscard]] std::vector<nvshmem_peer_result> init_nvshmem(
   std::span<std::shared_ptr<grpc::Channel> const> channels, std::string_view uid_bytes);

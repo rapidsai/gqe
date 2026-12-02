@@ -35,74 +35,18 @@
 
 #include <cudf/interop.hpp>
 #include <cudf/table/table.hpp>
-#include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <arrow/api.h>
 #include <arrow/c/bridge.h>
 #include <arrow/io/api.h>
 #include <arrow/ipc/api.h>
 
-#include <algorithm>
-#include <cstdint>
 #include <format>
 #include <stdexcept>
 
 namespace gqe::task_manager {
 
 namespace {
-
-/**
- * @brief One query's counter frame on the query memory statistics adaptor.
- *
- * The constructor pushes a frame of zero counters and the destructor pops it, also when the query
- * throws, so frames never accumulate. RMM folds a popped frame into the one below it. The frame's
- * peak is the query's peak above the bytes allocated when it started. If the query frees
- * allocations that predate it and reuses the space, the peak understates the query's own
- * allocations by the freed bytes.
- *
- * The frames live on one stack shared by all queries on the resource. Concurrent queries therefore
- * read and pop each other's frames, so the peak is attributed to one query only while it runs
- * alone. Pushes and pops stay balanced, so a pop never underflows the stack.
- *
- * A null adaptor, which means tracking is off, makes the frame a no-op.
- */
-class query_memory_frame {
- public:
-  explicit query_memory_frame(rmm::mr::statistics_resource_adaptor* statistics)
-    : _statistics{statistics}
-  {
-    if (_statistics != nullptr) { _statistics->push_counters(); }
-  }
-
-  ~query_memory_frame()
-  {
-    if (_statistics != nullptr) { _statistics->pop_counters(); }
-  }
-
-  query_memory_frame(query_memory_frame const&)            = delete;
-  query_memory_frame& operator=(query_memory_frame const&) = delete;
-  query_memory_frame(query_memory_frame&&)                 = delete;
-  query_memory_frame& operator=(query_memory_frame&&)      = delete;
-
-  /**
-   * @brief Return whether a frame was pushed, i.e. whether peak tracking is on.
-   */
-  [[nodiscard]] bool is_tracking() const noexcept { return _statistics != nullptr; }
-
-  /**
-   * @brief Return the peak bytes allocated since the frame was pushed.
-   *
-   * @pre `is_tracking()`, which the caller checks.
-   */
-  [[nodiscard]] std::uint64_t peak_bytes() const noexcept
-  {
-    return static_cast<std::uint64_t>(
-      std::max<std::int64_t>(_statistics->get_bytes_counter().peak, 0));
-  }
-
- private:
-  rmm::mr::statistics_resource_adaptor* _statistics;  ///< Null when peak tracking is off.
-};
 
 /// Serialize result views to Arrow IPC bytes.
 std::string serialize_to_arrow_ipc(std::span<cudf::table_view const> result_views,
@@ -249,10 +193,6 @@ service::execution_result plan_executor::operator()(physical::identified_plan ph
   }
   query_registration_guard guard{migration_svc, query_id};
 
-  // Peak tracking is off unless `track_query_memory` was set when the context was created.
-  // Declared before the task graph so that the graph's deallocations fall inside the frame.
-  query_memory_frame memory_frame{_ctx->query_memory_statistics()};
-
   // Declared after `query_ctx` so the graph and all QEP-owned state are destroyed before the
   // query-owned streams they may rely on, including during exception unwinding.
   std::unique_ptr<gqe::task_graph> task_graph;
@@ -283,19 +223,6 @@ service::execution_result plan_executor::operator()(physical::identified_plan ph
     } else {
       gqe::execute_task_graph_single_gpu(ctx_ref, task_graph.get());
     }
-  }
-
-  if (memory_frame.is_tracking()) {
-    // Profilers match the mark by name on the thread that pushed `execute_plan`. Under a CUPTI
-    // NVTX subscriber, each distinct payload grows CUPTI's attribute intern table, and every later
-    // GQE-domain NVTX event in the process pays for its size. See `track_query_memory`.
-    auto const peak_bytes = memory_frame.peak_bytes();
-    utility::nvtx_mark(
-      nvtx3::event_attributes{"query_memory_peak_bytes", nvtx3::payload{peak_bytes}});
-    GQE_LOG_DEBUG("Task manager rank {} query {} peak query memory {} bytes above its start",
-                  _rank,
-                  query_id,
-                  peak_bytes);
   }
 
   service::execution_result result;

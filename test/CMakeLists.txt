@@ -48,15 +48,19 @@ add_executable(decode_throughput_test optimizer/decode_throughput_test.cpp)
 target_link_libraries(decode_throughput_test PUBLIC gqe GTest::gtest_main)
 add_test(NAME decode_throughput_test COMMAND decode_throughput_test)
 
-# The calibration generator's tests need a Python whose SQLite has
-# percentile_cont, such as the GQE build container's.
-find_package(Python3 COMPONENTS Interpreter)
-if(Python3_Interpreter_FOUND)
-  add_test(
-    NAME calibration_generator_test
-    COMMAND ${Python3_EXECUTABLE} -m unittest discover -s
-            ${CMAKE_CURRENT_SOURCE_DIR}/../scripts/calibration -p "test_*.py")
-endif()
+add_executable(compression_cost_model_test
+               optimizer/compression_cost_model_test.cpp)
+target_link_libraries(compression_cost_model_test PUBLIC gqe GTest::gtest_main)
+add_test(NAME compression_cost_model_test COMMAND compression_cost_model_test)
+
+add_executable(compression_plan_test optimizer/compression_plan_test.cpp)
+target_link_libraries(compression_plan_test PUBLIC gqe GTest::gtest_main)
+add_test(NAME compression_plan_test COMMAND compression_plan_test)
+
+add_executable(compression_selection_test
+               storage/compression_selection_test.cpp)
+target_link_libraries(compression_selection_test PUBLIC gqe GTest::gtest_main)
+add_test(NAME compression_selection_test COMMAND compression_selection_test)
 
 add_executable(uuid_test utility/uuid_test.cpp)
 target_link_libraries(uuid_test PRIVATE gqe GTest::gtest_main)
@@ -118,6 +122,10 @@ add_executable(helpers_test utility/helpers.cpp)
 target_link_libraries(helpers_test PUBLIC gqe GTest::gtest_main)
 add_test(NAME helpers_test COMMAND helpers_test)
 
+add_executable(contiguous_partition_test utility/contiguous_partition_test.cpp)
+target_link_libraries(contiguous_partition_test PUBLIC gqe GTest::gtest_main)
+add_test(NAME contiguous_partition_test COMMAND contiguous_partition_test)
+
 add_executable(linux_test utility/linux_test.cpp)
 target_link_libraries(linux_test PUBLIC gqe GTest::gtest_main)
 add_test(NAME linux_test COMMAND linux_test)
@@ -125,10 +133,6 @@ add_test(NAME linux_test COMMAND linux_test)
 add_executable(thread_entry_test utility/thread_entry_test.cpp)
 target_link_libraries(thread_entry_test PUBLIC gqe GTest::gtest_main)
 add_test(NAME thread_entry_test COMMAND thread_entry_test)
-
-add_executable(fault_injection_test utility/fault_injection_test.cpp)
-target_link_libraries(fault_injection_test PUBLIC gqe GTest::gtest_main)
-add_test(NAME fault_injection_test COMMAND fault_injection_test)
 
 add_library(logical_test_common logical/common.cpp)
 set_property(TARGET logical_test_common PROPERTY CUDA_ARCHITECTURES
@@ -198,6 +202,12 @@ target_link_libraries(concatenate_task_test PUBLIC GTest::gtest_main
 target_link_libraries(concatenate_task_test PUBLIC cudf::cudftestutil
                                                    cudf::cudftestutil_impl)
 add_test(NAME concatenate_task COMMAND concatenate_task_test)
+
+add_executable(task_graph_execution_test executor/task_graph_execution_test.cpp)
+target_include_directories(task_graph_execution_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(task_graph_execution_test PUBLIC gqe GTest::gtest_main)
+add_test(NAME task_graph_execution COMMAND task_graph_execution_test)
 
 add_executable(project_task_test executor/project_task_test.cpp)
 target_include_directories(project_task_test
@@ -406,16 +416,6 @@ target_link_libraries(qep_merge_sort_task_test PUBLIC GTest::gtest_main
 target_link_libraries(qep_merge_sort_task_test PUBLIC cudf::cudftestutil
                                                       cudf::cudftestutil_impl)
 add_test(NAME qep_merge_sort COMMAND qep_merge_sort_task_test)
-
-add_executable(qep_join_materialization_test
-               qep/operator/join_materialization_test.cpp)
-target_include_directories(qep_join_materialization_test
-                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
-target_link_libraries(
-  qep_join_materialization_test
-  PUBLIC gqe GTest::gtest_main GTest::gmock cudf::cudftestutil
-         cudf::cudftestutil_impl)
-add_test(NAME qep_join_materialization COMMAND qep_join_materialization_test)
 
 add_executable(qep_perfect_hash_join_task_test
                qep/operator/perfect_hash_join_task_test.cpp)
@@ -838,18 +838,13 @@ target_link_libraries(in_memory_read_task_test PUBLIC cudf::cudftestutil
                                                       cudf::cudftestutil_impl)
 add_test(NAME in_memory_read_task COMMAND in_memory_read_task_test)
 
-# The test poisons a segment deliberately, and clears the poisoned flag between
-# cases, which only a build with fault injection provides.
-if(GQE_ENABLE_FAULT_INJECTION)
-  add_executable(shared_memory_poisoning_test
-                 storage/shared_memory_poisoning_test.cpp)
-  target_link_libraries(
-    shared_memory_poisoning_test
-    PUBLIC gqe GTest::gtest_main GTest::gmock cudf::cudftestutil
-           cudf::cudftestutil_impl)
-  add_test(NAME shared_memory_poisoning_test
-           COMMAND shared_memory_poisoning_test)
-endif()
+add_executable(shared_memory_poisoning_test
+               storage/shared_memory_poisoning_test.cpp)
+target_link_libraries(
+  shared_memory_poisoning_test
+  PUBLIC gqe GTest::gtest_main GTest::gmock cudf::cudftestutil
+         cudf::cudftestutil_impl)
+add_test(NAME shared_memory_poisoning_test COMMAND shared_memory_poisoning_test)
 
 add_executable(segment_layout_test storage/segment_layout_test.cpp)
 target_link_libraries(segment_layout_test PRIVATE gqe GTest::gtest_main)
@@ -870,6 +865,12 @@ add_test(
   NAME shared_segment_numa_multinode
   COMMAND shared_segment_test
           --gtest_filter=SharedSegmentNumaTest.PagesResideOnEachArenasBoundNode)
+add_test(
+  NAME shared_segment_numa_strict_node_bound
+  COMMAND
+    shared_segment_test
+    --gtest_filter=SharedSegmentNumaTest.StrictNodeBoundBindsEveryPageToTheChosenNode:SharedSegmentNumaTest.StrictNodeBoundRejectsAnUnpermittedNode
+)
 add_test(NAME shared_segment_numa_membind
          COMMAND shared_segment_test
                  --gtest_filter=SharedSegmentNumaTest.MembindRestrictsArenas)
@@ -879,9 +880,10 @@ add_test(
     shared_segment_test
     --gtest_filter=SharedSegmentNumaTest.CpuAffinityDoesNotRestrictMemoryNodes)
 set_tests_properties(
-  shared_segment_numa shared_segment_numa_multinode shared_segment_numa_membind
-  shared_segment_numa_cpu_affinity PROPERTIES LABELS "numa;hardware"
-                                              SKIP_REGULAR_EXPRESSION "SKIPPED")
+  shared_segment_numa shared_segment_numa_multinode
+  shared_segment_numa_strict_node_bound shared_segment_numa_membind
+  shared_segment_numa_cpu_affinity
+  PROPERTIES LABELS "numa;hardware" SKIP_REGULAR_EXPRESSION "SKIPPED")
 set_property(
   TEST shared_segment_numa_multinode shared_segment_numa_membind
        shared_segment_numa_cpu_affinity
@@ -897,6 +899,26 @@ target_link_libraries(output_table_builder_test PUBLIC GTest::gtest_main
 target_link_libraries(output_table_builder_test PUBLIC cudf::cudftestutil
                                                        cudf::cudftestutil_impl)
 add_test(NAME output_table_builder COMMAND output_table_builder_test)
+
+add_executable(in_memory_readable_view_test
+               storage/in_memory_readable_view_test.cpp)
+target_include_directories(in_memory_readable_view_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(in_memory_readable_view_test PUBLIC gqe)
+target_link_libraries(in_memory_readable_view_test PUBLIC GTest::gtest_main
+                                                          GTest::gmock)
+target_link_libraries(in_memory_readable_view_test
+                      PUBLIC cudf::cudftestutil cudf::cudftestutil_impl)
+add_test(NAME in_memory_readable_view_test COMMAND in_memory_readable_view_test)
+
+add_executable(pruning_test storage/pruning_test.cpp)
+target_include_directories(pruning_test
+                           PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/../include)
+target_link_libraries(pruning_test PUBLIC gqe)
+target_link_libraries(pruning_test PUBLIC GTest::gtest_main GTest::gmock)
+target_link_libraries(pruning_test PUBLIC cudf::cudftestutil
+                                          cudf::cudftestutil_impl)
+add_test(NAME pruning_test COMMAND pruning_test)
 
 add_executable(chunked_parquet_reader_test
                storage/chunked_parquet_reader_test.cpp)
@@ -1383,27 +1405,6 @@ target_link_libraries(process_group_test PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS}
                                                  GTest::gtest_main)
 add_test(NAME process_group_test COMMAND process_group_test)
 
-add_executable(
-  task_manager_group_test
-  node_manager/task_manager_group_test.cpp
-  ${CMAKE_SOURCE_DIR}/src/node_manager/task_manager_group.cpp
-  ${CMAKE_SOURCE_DIR}/src/node_manager/spawn.cpp)
-target_include_directories(task_manager_group_test BEFORE
-                           PRIVATE ${ARROW_FLIGHT_SQL_INCLUDE_DIRS})
-target_link_libraries(task_manager_group_test
-                      PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS} GTest::gtest_main)
-add_test(NAME task_manager_group_test COMMAND task_manager_group_test)
-
-add_executable(
-  nvshmem_bootstrap_test
-  node_manager/nvshmem_bootstrap_test.cpp
-  ${CMAKE_SOURCE_DIR}/src/node_manager/nvshmem_bootstrap.cpp)
-target_include_directories(nvshmem_bootstrap_test BEFORE
-                           PRIVATE ${ARROW_FLIGHT_SQL_INCLUDE_DIRS})
-target_link_libraries(nvshmem_bootstrap_test
-                      PRIVATE gqe ${ARROW_FLIGHT_SQL_LIBS} GTest::gtest_main)
-add_test(NAME nvshmem_bootstrap_test COMMAND nvshmem_bootstrap_test)
-
 # stats_tables.cpp lives in the gqe_node_manager executable; compile it directly
 # into the test (as process_group_test does with spawn.cpp) so the projection
 # helpers can be exercised. Arrow Flight SQL include dirs must come first
@@ -1483,6 +1484,10 @@ target_link_libraries(flight_sql_lifecycle_test PRIVATE gqe GTest::gtest_main
                                                         Boost::process)
 target_compile_definitions(flight_sql_lifecycle_test
                            PRIVATE ${FLIGHT_SQL_COMPILE_DEFS})
+if(GQE_ENABLE_FAULT_INJECTION)
+  target_compile_definitions(flight_sql_lifecycle_test
+                             PRIVATE GQE_ENABLE_FAULT_INJECTION)
+endif()
 add_test(NAME flight_sql_lifecycle_test COMMAND flight_sql_lifecycle_test)
 add_dependencies(flight_sql_lifecycle_test gqe_node_manager gqe_task_manager)
 

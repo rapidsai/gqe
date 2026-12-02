@@ -39,7 +39,7 @@ namespace gqe {
 namespace qep {
 
 filter_task::filter_task(std::unique_ptr<gqe::expression> condition)
-  : stateless_transform_task(task_ordering::preserve), _condition(std::move(condition))
+  : optional_transform_task(task_ordering::preserve), _condition(std::move(condition))
 {
   GQE_EXPECTS(
     _condition != nullptr, "qep::filter_task: condition must not be null", std::invalid_argument);

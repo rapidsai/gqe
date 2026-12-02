@@ -20,7 +20,6 @@
 #include <gqe/qep/operator/bounded_hash_aggregate.hpp>
 #include <gqe/qep/shapes/indirect_table.hpp>
 #include <gqe/qep/state.hpp>
-#include <gqe/types.hpp>
 
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/table_utilities.hpp>
@@ -214,10 +213,7 @@ TEST(QepBoundedHashAggregateTaskTest, SumInt64SingleChunk)
                               int64_column_wrapper{1, 2, 3, 4, 5, 6}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    3};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 3};
 
   expect_aggregate_matches_groupby(
     build, chunks, cudf::make_sum_aggregation<cudf::groupby_aggregation>(), 1024);
@@ -237,10 +233,7 @@ TEST(QepBoundedHashAggregateTaskTest, SumFloat64MultiChunk)
                               double_column_wrapper{3.5, 4.0, 4.5}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, float64_type},
-    3};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, float64_type}, 3};
 
   expect_aggregate_matches_groupby(
     build, chunks, cudf::make_sum_aggregation<cudf::groupby_aggregation>(), 2);
@@ -253,10 +246,7 @@ TEST(QepBoundedHashAggregateTaskTest, SumFloat32)
                               float_column_wrapper{1.25F, 2.5F, 4.0F}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int32_type, float32_type},
-    2};
+    0, {cudf::aggregation::SUM, 1}, {int32_type, float32_type}, 2};
 
   expect_aggregate_matches_groupby(
     build, chunks, cudf::make_sum_aggregation<cudf::groupby_aggregation>());
@@ -269,10 +259,7 @@ TEST(QepBoundedHashAggregateTaskTest, SumInt32InputWidensToInt64)
                               int32_column_wrapper{10, 20, 30}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    2};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 2};
 
   expect_aggregate_matches_groupby(
     build, chunks, cudf::make_sum_aggregation<cudf::groupby_aggregation>());
@@ -286,20 +273,14 @@ TEST(QepBoundedHashAggregateTaskTest, CountValidAndCountAllWithNullValues)
                int32_column_wrapper{{9, 9, 9, 9, 9}, {true, false, true, false, false}}.release()));
 
   qep::bounded_hash_aggregate_build_task const count_valid{
-    0,
-    {cudf::aggregation::COUNT_VALID, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int32_type},
-    2};
+    0, {cudf::aggregation::COUNT_VALID, 1}, {int64_type, int32_type}, 2};
   expect_aggregate_matches_groupby(
     count_valid,
     chunks,
     cudf::make_count_aggregation<cudf::groupby_aggregation>(cudf::null_policy::EXCLUDE));
 
   qep::bounded_hash_aggregate_build_task const count_all{
-    0,
-    {cudf::aggregation::COUNT_ALL, std::nullopt, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int32_type},
-    2};
+    0, {cudf::aggregation::COUNT_ALL, std::nullopt}, {int64_type, int32_type}, 2};
   expect_aggregate_matches_groupby(
     count_all,
     chunks,
@@ -313,18 +294,12 @@ TEST(QepBoundedHashAggregateTaskTest, MinAndMaxInt32)
                               int32_column_wrapper{5, -2, 9, 7, -4}.release()));
 
   qep::bounded_hash_aggregate_build_task const min_task{
-    0,
-    {cudf::aggregation::MIN, 1, std::nullopt, gqe::nullability::nullable},
-    {int32_type, int32_type},
-    2};
+    0, {cudf::aggregation::MIN, 1}, {int32_type, int32_type}, 2};
   expect_aggregate_matches_groupby(
     min_task, chunks, cudf::make_min_aggregation<cudf::groupby_aggregation>());
 
   qep::bounded_hash_aggregate_build_task const max_task{
-    0,
-    {cudf::aggregation::MAX, 1, std::nullopt, gqe::nullability::nullable},
-    {int32_type, int32_type},
-    2};
+    0, {cudf::aggregation::MAX, 1}, {int32_type, int32_type}, 2};
   expect_aggregate_matches_groupby(
     max_task, chunks, cudf::make_max_aggregation<cudf::groupby_aggregation>());
 }
@@ -342,18 +317,12 @@ TEST(QepBoundedHashAggregateTaskTest, MinAndMaxFloat64WithNan)
                               double_column_wrapper{2.0, -1.0, nan, 5.0, nan}.release()));
 
   qep::bounded_hash_aggregate_build_task const min_task{
-    0,
-    {cudf::aggregation::MIN, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, float64_type},
-    3};
+    0, {cudf::aggregation::MIN, 1}, {int64_type, float64_type}, 3};
   expect_aggregate_matches_groupby(
     min_task, chunks, cudf::make_min_aggregation<cudf::groupby_aggregation>());
 
   qep::bounded_hash_aggregate_build_task const max_task{
-    0,
-    {cudf::aggregation::MAX, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, float64_type},
-    3};
+    0, {cudf::aggregation::MAX, 1}, {int64_type, float64_type}, 3};
   expect_aggregate_matches_groupby(
     max_task, chunks, cudf::make_max_aggregation<cudf::groupby_aggregation>());
 }
@@ -370,10 +339,7 @@ TEST(QepBoundedHashAggregateTaskTest, ProductInt32WidensToInt64)
     int32_column_wrapper{{2, 3, 5, 7, 9, 9}, {true, true, true, true, false, false}}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::PRODUCT, 1, std::nullopt, gqe::nullability::nullable},
-    {int32_type, int64_type},
-    3};
+    0, {cudf::aggregation::PRODUCT, 1}, {int32_type, int64_type}, 3};
 
   expect_aggregate_matches_groupby(
     build, chunks, cudf::make_product_aggregation<cudf::groupby_aggregation>());
@@ -389,10 +355,7 @@ TEST(QepBoundedHashAggregateTaskTest, ProductFloat64)
                               double_column_wrapper{0.5, 2.0, 4.0, 8.0, 2.0}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::PRODUCT, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, float64_type},
-    2};
+    0, {cudf::aggregation::PRODUCT, 1}, {int64_type, float64_type}, 2};
 
   expect_aggregate_matches_groupby(
     build, chunks, cudf::make_product_aggregation<cudf::groupby_aggregation>());
@@ -452,19 +415,13 @@ TEST(QepBoundedHashAggregateTaskTest, MinByAndMaxByInt64Ordering)
   qep::bounded_hash_aggregate_scan_task const scan{16};
 
   qep::bounded_hash_aggregate_build_task const min_by{
-    0,
-    {cudf::aggregation::ARGMIN, 1, 2, gqe::nullability::nullable},
-    {int64_type, float64_type, int64_type},
-    4};
+    0, {cudf::aggregation::ARGMIN, 1, 2}, {int64_type, float64_type, int64_type}, 4};
   auto const min_result   = run_aggregate(min_by, scan, chunks);
   auto const min_expected = reference(cudf::make_argmin_aggregation<cudf::groupby_aggregation>());
   expect_tables_equal_unordered(min_result->view(), min_expected->view());
 
   qep::bounded_hash_aggregate_build_task const max_by{
-    0,
-    {cudf::aggregation::ARGMAX, 1, 2, gqe::nullability::nullable},
-    {int64_type, float64_type, int64_type},
-    4};
+    0, {cudf::aggregation::ARGMAX, 1, 2}, {int64_type, float64_type, int64_type}, 4};
   auto const max_result   = run_aggregate(max_by, scan, chunks);
   auto const max_expected = reference(cudf::make_argmax_aggregation<cudf::groupby_aggregation>());
   expect_tables_equal_unordered(max_result->view(), max_expected->view());
@@ -488,10 +445,7 @@ TEST(QepBoundedHashAggregateTaskTest, MinByFloat64OrderingWithNanAndNulls)
     int64_column_wrapper{111, 222, 333, 444, 555, 666}.release()));
 
   qep::bounded_hash_aggregate_build_task const min_by{
-    0,
-    {cudf::aggregation::ARGMIN, 1, 2, gqe::nullability::nullable},
-    {int64_type, int64_type, float64_type},
-    3};
+    0, {cudf::aggregation::ARGMIN, 1, 2}, {int64_type, int64_type, float64_type}, 3};
   qep::bounded_hash_aggregate_scan_task const scan{16};
   auto const result = run_aggregate(min_by, scan, chunks);
 
@@ -523,10 +477,7 @@ TEST(QepBoundedHashAggregateTaskTest, MinByNullPayloadRowsAreSkipped)
     int64_column_wrapper(payload.begin(), payload.end(), payload_valid.begin()).release()));
 
   qep::bounded_hash_aggregate_build_task const min_by{
-    0,
-    {cudf::aggregation::ARGMIN, 1, 2, gqe::nullability::nullable},
-    {int64_type, int64_type, int64_type},
-    2};
+    0, {cudf::aggregation::ARGMIN, 1, 2}, {int64_type, int64_type, int64_type}, 2};
   qep::bounded_hash_aggregate_scan_task const scan{16};
   auto const result = run_aggregate(min_by, scan, chunks);
 
@@ -561,10 +512,7 @@ TEST(QepBoundedHashAggregateTaskTest, MinByNullPayloadComposesWithTheMask)
     make_masked_table(bool_column_wrapper(mask.begin(), mask.end()).release(), data));
 
   qep::bounded_hash_aggregate_build_task const min_by{
-    0,
-    {cudf::aggregation::ARGMIN, 1, 2, gqe::nullability::nullable},
-    {int64_type, int64_type, int64_type},
-    1};
+    0, {cudf::aggregation::ARGMIN, 1, 2}, {int64_type, int64_type, int64_type}, 1};
   qep::bounded_hash_aggregate_scan_task const scan{16};
   auto const result = run_aggregate(min_by, scan, chunks);
 
@@ -594,18 +542,12 @@ TEST(QepBoundedHashAggregateTaskTest, Decimal128MinAndMax)
   auto const decimal128_type = cudf::data_type{cudf::type_id::DECIMAL128, -2};
 
   qep::bounded_hash_aggregate_build_task const min_task{
-    0,
-    {cudf::aggregation::MIN, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, decimal128_type},
-    4};
+    0, {cudf::aggregation::MIN, 1}, {int64_type, decimal128_type}, 4};
   expect_aggregate_matches_groupby(
     min_task, chunks, cudf::make_min_aggregation<cudf::groupby_aggregation>());
 
   qep::bounded_hash_aggregate_build_task const max_task{
-    0,
-    {cudf::aggregation::MAX, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, decimal128_type},
-    4};
+    0, {cudf::aggregation::MAX, 1}, {int64_type, decimal128_type}, 4};
   expect_aggregate_matches_groupby(
     max_task, chunks, cudf::make_max_aggregation<cudf::groupby_aggregation>());
 }
@@ -621,10 +563,7 @@ TEST(QepBoundedHashAggregateTaskTest, SumOfSquaresWidensToInt64)
                               int32_column_wrapper{100000, 3, -100000, 4}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM_OF_SQUARES, 1, std::nullopt, gqe::nullability::nullable},
-    {int32_type, int64_type},
-    2};
+    0, {cudf::aggregation::SUM_OF_SQUARES, 1}, {int32_type, int64_type}, 2};
 
   expect_aggregate_matches_groupby(
     build, chunks, cudf::make_sum_of_squares_aggregation<cudf::groupby_aggregation>());
@@ -640,10 +579,7 @@ TEST(QepBoundedHashAggregateTaskTest, NullKeysFormOneGroup)
                int64_column_wrapper{10, 20, 30, 40, 50}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    2};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 2};
 
   expect_aggregate_matches_groupby(
     build, chunks, cudf::make_sum_aggregation<cudf::groupby_aggregation>());
@@ -658,10 +594,7 @@ TEST(QepBoundedHashAggregateTaskTest, SentinelValuedKeyIsALegalGroup)
                               int64_column_wrapper{10, 20, 30, 40}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    1};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 1};
 
   expect_aggregate_matches_groupby(
     build, chunks, cudf::make_sum_aggregation<cudf::groupby_aggregation>());
@@ -682,10 +615,7 @@ TEST(QepBoundedHashAggregateTaskTest, AllNullValueGroupAggregatesToNull)
     int64_column_wrapper{{7, 7, 5, 7, 7}, {false, false, true, false, false}}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    2};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 2};
   qep::bounded_hash_aggregate_scan_task const scan{16};
   auto const result = run_aggregate(build, scan, chunks);
 
@@ -710,10 +640,7 @@ TEST(QepBoundedHashAggregateTaskTest, EveryValueNullYieldsAllNullSums)
     int64_column_wrapper{{7, 7, 7, 7, 7}, {false, false, false, false, false}}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    3};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 3};
   qep::bounded_hash_aggregate_scan_task const scan{16};
   auto const result = run_aggregate(build, scan, chunks);
 
@@ -740,10 +667,7 @@ TEST(QepBoundedHashAggregateTaskTest, SumFloat64PropagatesNan)
                               double_column_wrapper{1.0, nan, 2.0, 3.0, nan}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, float64_type},
-    3};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, float64_type}, 3};
   qep::bounded_hash_aggregate_scan_task const scan{16};
   auto const result = run_aggregate(build, scan, chunks);
 
@@ -773,10 +697,7 @@ TEST(QepBoundedHashAggregateTaskTest, MaskedChunksSkipExcludedRows)
     data));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    2};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 2};
   qep::bounded_hash_aggregate_scan_task const scan{16};
   auto const result = run_aggregate(build, scan, chunks);
 
@@ -815,10 +736,7 @@ TEST(QepBoundedHashAggregateTaskTest, MaskedChunksWithNullKeysAndNullValues)
                       data));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    3};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 3};
   qep::bounded_hash_aggregate_scan_task const scan{16};
   auto const result = run_aggregate(build, scan, chunks);
 
@@ -827,258 +745,6 @@ TEST(QepBoundedHashAggregateTaskTest, MaskedChunksWithNullKeysAndNullValues)
                                           filtered->view().column(1),
                                           cudf::make_sum_aggregation<cudf::groupby_aggregation>());
   expect_tables_equal_unordered(result->view(), expected->view());
-}
-
-// ----- Value columns declared NOT NULL -----
-
-/**
- * @brief A value column declared NOT NULL aggregates like a nullable one, with the result
- * column non-nullable.
- *
- * The chunks exercise everything the declaration does not cover:
- *
- *  - A NULL key.
- *  - The sentinel key.
- *  - A valid-row mask with a NULL entry.
- *  - A value column that carries an all-valid null mask, which the declaration still admits.
- */
-TEST(QepBoundedHashAggregateTaskTest, NotNullValuesAggregateWithoutValidityTracking)
-{
-  // The reference input: both chunks concatenated, with the valid-row mask of the first chunk
-  // extended by all-true entries for the unmasked second chunk.
-  std::vector<int64_t> const key_values{1, 0, 1, 2, 2, 1, int64_sentinel, 2};
-  std::vector<bool> const key_valid{true, false, true, true, true, true, true, true};
-  std::vector<int64_t> const value_values{10, 20, 30, 40, 50, 60, 70, 80};
-  std::vector<bool> const mask_values{true, true, false, true, true, true, true, true};
-  std::vector<bool> const mask_valid{true, true, true, false, true, true, true, true};
-  auto keys   = int64_column_wrapper(key_values.begin(), key_values.end(), key_valid.begin());
-  auto values = int64_column_wrapper(value_values.begin(), value_values.end());
-  auto mask   = bool_column_wrapper(mask_values.begin(), mask_values.end(), mask_valid.begin());
-
-  std::vector<qep::state_container> chunks;
-  auto masked_data =
-    make_table(int64_column_wrapper{{1, 0, 1, 2}, {true, false, true, true}}.release(),
-               int64_column_wrapper{{10, 20, 30, 40}, {true, true, true, true}}.release());
-  chunks.push_back(make_masked_table(
-    bool_column_wrapper{{true, true, false, true}, {true, true, true, false}}.release(),
-    masked_data));
-  chunks.push_back(
-    make_table(int64_column_wrapper(key_values.begin() + 4, key_values.end()).release(),
-               int64_column_wrapper(value_values.begin() + 4, value_values.end()).release()));
-
-  qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::not_null},
-    {int64_type, int64_type},
-    2};
-  qep::bounded_hash_aggregate_scan_task const scan{16};
-  auto const result = run_aggregate(build, scan, chunks);
-  EXPECT_FALSE(result->get_column(1).nullable());
-
-  auto const filtered = cudf::apply_retention_mask(cudf::table_view{{keys, values}}, mask);
-  auto const expected = reference_groupby(filtered->view().column(0),
-                                          filtered->view().column(1),
-                                          cudf::make_sum_aggregation<cudf::groupby_aggregation>());
-  expect_tables_equal_unordered(result->view(), expected->view());
-}
-
-/**
- * @brief The split DECIMAL128 SUM over a value column declared NOT NULL, the TPC-H Q18 shape.
- */
-TEST(QepBoundedHashAggregateTaskTest, NotNullDecimal64SumWidensToDecimal128)
-{
-  using decimal64_wrapper = cudf::test::fixed_point_column_wrapper<int64_t>;
-  auto const scale        = numeric::scale_type{-2};
-  cudf::data_type const decimal128_type{cudf::type_id::DECIMAL128, -2};
-
-  auto keys   = int64_column_wrapper{1, 2, 1, 2, 3};
-  auto values = decimal64_wrapper{{125, 250, 375, -500, 1}, scale};
-
-  std::vector<qep::state_container> chunks;
-  chunks.push_back(make_table(int64_column_wrapper{1, 2, 1}.release(),
-                              decimal64_wrapper{{125, 250, 375}, scale}.release()));
-  chunks.push_back(make_table(int64_column_wrapper{2, 3}.release(),
-                              decimal64_wrapper{{-500, 1}, scale}.release()));
-
-  qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::not_null},
-    {int64_type, decimal128_type},
-    3};
-  qep::bounded_hash_aggregate_scan_task const scan{16};
-  auto const result = run_aggregate(build, scan, chunks);
-  EXPECT_FALSE(result->get_column(1).nullable());
-
-  auto const narrow =
-    reference_groupby(keys, values, cudf::make_sum_aggregation<cudf::groupby_aggregation>());
-  auto const widened  = cudf::cast(narrow->view().column(1), decimal128_type);
-  auto const expected = cudf::table_view{{narrow->view().column(0), widened->view()}};
-  expect_tables_equal_unordered(result->view(), expected);
-}
-
-/**
- * @brief The NOT NULL declaration covers the ARGMIN/ARGMAX payload column too, so the kernel
- * reads neither the ordering nor the payload null mask. Winners are fixed by construction.
- */
-TEST(QepBoundedHashAggregateTaskTest, NotNullMinByAndMaxByReadNoMasks)
-{
-  if (!supports_128_bit_cas()) { GTEST_SKIP() << cas_128_skip_message; }
-
-  std::vector<qep::state_container> chunks;
-  chunks.push_back(make_table(int64_column_wrapper{1, 1, 2, 2, 3}.release(),
-                              int64_column_wrapper{50, 30, 70, 90, 7}.release(),
-                              double_column_wrapper{1.5, 2.5, 3.5, 4.5, 5.5}.release()));
-  qep::bounded_hash_aggregate_scan_task const scan{16};
-
-  qep::bounded_hash_aggregate_build_task const min_by{
-    0,
-    {cudf::aggregation::ARGMIN, 1, 2, gqe::nullability::not_null},
-    {int64_type, float64_type, int64_type},
-    3};
-  auto const min_result = run_aggregate(min_by, scan, chunks);
-  EXPECT_FALSE(min_result->get_column(1).nullable());
-  auto const min_expected_keys    = int64_column_wrapper{1, 2, 3};
-  auto const min_expected_payload = double_column_wrapper{2.5, 3.5, 5.5};
-  expect_tables_equal_unordered(min_result->view(),
-                                cudf::table_view{{min_expected_keys, min_expected_payload}});
-
-  qep::bounded_hash_aggregate_build_task const max_by{
-    0,
-    {cudf::aggregation::ARGMAX, 1, 2, gqe::nullability::not_null},
-    {int64_type, float64_type, int64_type},
-    3};
-  auto const max_result = run_aggregate(max_by, scan, chunks);
-  EXPECT_FALSE(max_result->get_column(1).nullable());
-  auto const max_expected_keys    = int64_column_wrapper{1, 2, 3};
-  auto const max_expected_payload = double_column_wrapper{1.5, 4.5, 5.5};
-  expect_tables_equal_unordered(max_result->view(),
-                                cudf::table_view{{max_expected_keys, max_expected_payload}});
-}
-
-/**
- * @brief Counts record no validity, so a NOT NULL declaration only drops the mask read, and
- * COUNT_VALID then counts every selected row.
- */
-TEST(QepBoundedHashAggregateTaskTest, NotNullCountValidCountsEveryRow)
-{
-  std::vector<qep::state_container> chunks;
-  chunks.push_back(make_table(
-    int64_column_wrapper{1, 1, 2, 3, 3, 3}.release(),
-    int64_column_wrapper{{7, 7, 7, 7, 7, 7}, {true, true, true, true, true, true}}.release()));
-
-  qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::COUNT_VALID, 1, std::nullopt, gqe::nullability::not_null},
-    {int64_type, int32_type},
-    3};
-  expect_aggregate_matches_groupby(
-    build,
-    chunks,
-    cudf::make_count_aggregation<cudf::groupby_aggregation>(cudf::null_policy::EXCLUDE));
-}
-
-/**
- * @brief A NULL in a masked-out row does not contradict the NOT NULL declaration.
- *
- *  - The SUM chunk hides a NULL value behind the valid-row mask.
- *  - The ARGMIN chunk hides a NULL payload behind the mask.
- *  - Reference: filter by the mask, then aggregate.
- */
-TEST(QepBoundedHashAggregateTaskTest, NotNullDeclarationIgnoresMaskedOutNulls)
-{
-  auto const mask_wrapper = bool_column_wrapper{{true, false, true, true, false}};
-  auto keys               = int64_column_wrapper{1, 1, 2, 2, 2};
-  auto values = int64_column_wrapper{{10, 20, 30, 40, 50}, {true, false, true, true, false}};
-
-  std::vector<qep::state_container> chunks;
-  auto data = make_table(
-    int64_column_wrapper{1, 1, 2, 2, 2}.release(),
-    int64_column_wrapper{{10, 20, 30, 40, 50}, {true, false, true, true, false}}.release());
-  chunks.push_back(
-    make_masked_table(bool_column_wrapper{{true, false, true, true, false}}.release(), data));
-
-  qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::not_null},
-    {int64_type, int64_type},
-    2};
-  qep::bounded_hash_aggregate_scan_task const scan{16};
-  auto const result = run_aggregate(build, scan, chunks);
-  EXPECT_FALSE(result->get_column(1).nullable());
-
-  auto const filtered = cudf::apply_retention_mask(cudf::table_view{{keys, values}}, mask_wrapper);
-  auto const expected = reference_groupby(filtered->view().column(0),
-                                          filtered->view().column(1),
-                                          cudf::make_sum_aggregation<cudf::groupby_aggregation>());
-  expect_tables_equal_unordered(result->view(), expected->view());
-
-  if (!supports_128_bit_cas()) { return; }
-  std::vector<qep::state_container> payload_chunks;
-  auto payload_data =
-    make_table(int64_column_wrapper{1, 1, 2}.release(),
-               int64_column_wrapper{10, 20, 30}.release(),
-               double_column_wrapper{{1.5, 2.5, 3.5}, {true, false, true}}.release());
-  payload_chunks.push_back(
-    make_masked_table(bool_column_wrapper{{true, false, true}}.release(), payload_data));
-  qep::bounded_hash_aggregate_build_task const min_by{
-    0,
-    {cudf::aggregation::ARGMIN, 1, 2, gqe::nullability::not_null},
-    {int64_type, float64_type, int64_type},
-    2};
-  qep::bounded_hash_aggregate_scan_task const payload_scan{16};
-  auto const payload_result = run_aggregate(min_by, payload_scan, payload_chunks);
-  EXPECT_FALSE(payload_result->get_column(1).nullable());
-  // Key 1 keeps only row 0, whose payload is 1.5. Key 2 keeps row 2, whose payload is 3.5.
-  auto const expected_keys    = int64_column_wrapper{1, 2};
-  auto const expected_payload = double_column_wrapper{1.5, 3.5};
-  expect_tables_equal_unordered(payload_result->view(),
-                                cudf::table_view{{expected_keys, expected_payload}});
-}
-
-/**
- * @brief A NULL in a selected row of a column declared NOT NULL makes `finalize` throw.
- *
- *  - A masked chunk that selects its NULL value.
- *  - An unmasked chunk with a NULL value.
- *  - An unmasked chunk with a NULL ARGMIN payload.
- */
-TEST(QepBoundedHashAggregateTaskTest, NotNullDeclarationViolatedByAChunkThrows)
-{
-  std::vector<qep::state_container> masked_chunks;
-  auto masked_data = make_table(int64_column_wrapper{1, 1, 2}.release(),
-                                int64_column_wrapper{{10, 20, 30}, {true, false, true}}.release());
-  masked_chunks.push_back(
-    make_masked_table(bool_column_wrapper{{false, true, true}}.release(), masked_data));
-  qep::bounded_hash_aggregate_build_task const masked_build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::not_null},
-    {int64_type, int64_type},
-    2};
-  EXPECT_THROW(std::ignore = run_build(masked_build, masked_chunks), std::runtime_error);
-
-  std::vector<qep::state_container> chunks;
-  chunks.push_back(make_table(int64_column_wrapper{1, 1, 2}.release(),
-                              int64_column_wrapper{{10, 20, 30}, {true, false, true}}.release()));
-
-  qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::not_null},
-    {int64_type, int64_type},
-    2};
-  EXPECT_THROW(std::ignore = run_build(build, chunks), std::runtime_error);
-
-  if (!supports_128_bit_cas()) { return; }
-  std::vector<qep::state_container> payload_chunks;
-  payload_chunks.push_back(
-    make_table(int64_column_wrapper{1, 1, 2}.release(),
-               int64_column_wrapper{10, 20, 30}.release(),
-               double_column_wrapper{{1.5, 2.5, 3.5}, {true, false, true}}.release()));
-  qep::bounded_hash_aggregate_build_task const min_by{
-    0,
-    {cudf::aggregation::ARGMIN, 1, 2, gqe::nullability::not_null},
-    {int64_type, float64_type, int64_type},
-    2};
-  EXPECT_THROW(std::ignore = run_build(min_by, payload_chunks), std::runtime_error);
 }
 
 // ----- Empty input and empty chunks -----
@@ -1088,10 +754,7 @@ TEST(QepBoundedHashAggregateTaskTest, EmptyInputEmitsSchemaCorrectEmptyResult)
   std::vector<qep::state_container> const chunks;
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, float64_type},
-    4};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, float64_type}, 4};
   qep::bounded_hash_aggregate_scan_task const scan{16};
   auto const outputs = run_scan(scan, run_build(build, chunks));
 
@@ -1116,10 +779,7 @@ TEST(QepBoundedHashAggregateTaskTest, EmptyChunksAreNoOps)
   chunks.push_back(make_table(int64_column_wrapper{}.release(), int64_column_wrapper{}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    2};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 2};
   qep::bounded_hash_aggregate_scan_task const scan{16};
   auto const result = run_aggregate(build, scan, chunks);
 
@@ -1143,10 +803,7 @@ TEST(QepBoundedHashAggregateTaskTest, ResultsAreIdenticalAcrossScanWindowSizes)
                int64_column_wrapper{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    8};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 8};
 
   std::unique_ptr<cudf::table> baseline;
   for (auto const target_chunk_rows : {1, 3, 1 << 20}) {
@@ -1181,10 +838,7 @@ TEST(QepBoundedHashAggregateTaskTest, SplitScansPartitionTheMap)
     int64_column_wrapper{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    8};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 8};
   qep::bounded_hash_aggregate_scan_task const scan{2};
   EXPECT_GE(scan.max_splits(), 1);
 
@@ -1218,10 +872,7 @@ TEST(QepBoundedHashAggregateTaskTest, SingleOutputEmitsTheMapAsOneChunk)
                               int64_column_wrapper{1, 2, 3, 4, 5}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    3};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 3};
   qep::bounded_hash_aggregate_scan_task const scan{
     qep::bounded_hash_aggregate_scan_task::single_output};
   auto const outputs = run_scan(scan, run_build(build, chunks));
@@ -1249,10 +900,7 @@ TEST(QepBoundedHashAggregateTaskTest, SegmentAlignedWindowsScanLargeMaps)
                int64_column_wrapper(key_values.begin(), key_values.end()).release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    num_groups};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, num_groups};
   // The row bound of 100,000 rounds down to one 65,536-slot segment per window.
   qep::bounded_hash_aggregate_scan_task const scan{100000};
   auto const outputs = run_scan(scan, run_build(build, chunks));
@@ -1281,10 +929,7 @@ TEST(QepBoundedHashAggregateTaskTest, ViolatedBoundThrowsInsteadOfHanging)
                               int64_column_wrapper{1, 1, 1, 1, 1, 1, 1, 1}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    2};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 2};
 
   gqe::context_reference ctx_ref{};
   auto accumulator = build.initialize(ctx_ref);
@@ -1308,10 +953,7 @@ TEST(QepBoundedHashAggregateTaskTest, ExceededBoundThrowsAtFinalize)
       make_table(int64_column_wrapper(key_values.begin(), key_values.end()).release(),
                  int64_column_wrapper(key_values.begin(), key_values.end()).release()));
     qep::bounded_hash_aggregate_build_task const build{
-      0,
-      {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-      {int64_type, int64_type},
-      4};
+      0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 4};
     return run_build(build, chunks);
   };
 
@@ -1344,10 +986,7 @@ TEST(QepBoundedHashAggregateTaskTest, ConcurrentNextFromMultipleThreads)
   }
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    num_groups};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, num_groups};
 
   gqe::context_reference ctx_ref{};
   auto accumulator = build.initialize(ctx_ref);
@@ -1389,10 +1028,7 @@ TEST(QepBoundedHashAggregateTaskTest, MapIsAllocatedOnceAndFreedOnce)
   auto const stream_handle = gqe::query_stream::default_stream();
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    64};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 64};
 
   auto accumulator     = build.initialize(ctx_ref, stream_handle, build_mr);
   auto const map_bytes = build_mr.get_allocated_bytes();
@@ -1445,10 +1081,7 @@ TEST(QepBoundedHashAggregateTaskTest, Decimal64SumWidensToDecimal128)
                               decimal64_wrapper{{125, 250, 375, -500}, scale}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, decimal128_type},
-    2};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, decimal128_type}, 2};
   qep::bounded_hash_aggregate_scan_task const scan{16};
   auto const result = run_aggregate(build, scan, chunks);
 
@@ -1487,10 +1120,7 @@ TEST(QepBoundedHashAggregateTaskTest, Decimal128SumCrossesTheInt64Range)
                                 decimal128_wrapper(round.begin(), round.end(), scale).release()));
   }
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, decimal128_type},
-    4};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, decimal128_type}, 4};
   expect_aggregate_matches_groupby(
     build, chunks, cudf::make_sum_aggregation<cudf::groupby_aggregation>());
 }
@@ -1509,10 +1139,7 @@ TEST(QepBoundedHashAggregateTaskTest, TimestampKeysUseIntegerRepDispatch)
                               int64_column_wrapper{1, 2, 3, 4, 5}.release()));
 
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {timestamp_type, int64_type},
-    3};
+    0, {cudf::aggregation::SUM, 1}, {timestamp_type, int64_type}, 3};
   qep::bounded_hash_aggregate_scan_task const scan{16};
   auto const result = run_aggregate(build, scan, chunks);
 
@@ -1578,91 +1205,50 @@ TEST(QepBoundedHashAggregateTaskTest, UnsupportedShapesAreRejectedAtConstruction
   // A DECIMAL128 PRODUCT changes the scale; rejected.
   EXPECT_THROW((qep::bounded_hash_aggregate_build_task{
                  0,
-                 {cudf::aggregation::PRODUCT, 1, std::nullopt, gqe::nullability::nullable},
+                 {cudf::aggregation::PRODUCT, 1},
                  {int64_type, cudf::data_type{cudf::type_id::DECIMAL128, -2}},
                  4}),
                std::logic_error);
   // ARGMIN requires the argument column and the declared ordering type.
   EXPECT_THROW((qep::bounded_hash_aggregate_build_task{
-                 0,
-                 {cudf::aggregation::ARGMIN, 1, std::nullopt, gqe::nullability::nullable},
-                 {int64_type, float64_type, int64_type},
-                 4}),
+                 0, {cudf::aggregation::ARGMIN, 1}, {int64_type, float64_type, int64_type}, 4}),
                std::logic_error);
   EXPECT_THROW((qep::bounded_hash_aggregate_build_task{
-                 0,
-                 {cudf::aggregation::ARGMIN, 1, 2, gqe::nullability::nullable},
-                 {int64_type, float64_type},
-                 4}),
+                 0, {cudf::aggregation::ARGMIN, 1, 2}, {int64_type, float64_type}, 4}),
                std::logic_error);
   // An INT32 ordering type has no 8-byte storage; rejected.
   EXPECT_THROW((qep::bounded_hash_aggregate_build_task{
-                 0,
-                 {cudf::aggregation::ARGMAX, 1, 2, gqe::nullability::nullable},
-                 {int64_type, float64_type, int32_type},
-                 4}),
+                 0, {cudf::aggregation::ARGMAX, 1, 2}, {int64_type, float64_type, int32_type}, 4}),
                std::logic_error);
   // DECIMAL128 keys need an undecomposable 128-bit CAS; deferred.
   EXPECT_THROW((qep::bounded_hash_aggregate_build_task{
-                 0,
-                 {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-                 {decimal128_type, decimal128_type},
-                 4}),
+                 0, {cudf::aggregation::SUM, 1}, {decimal128_type, decimal128_type}, 4}),
                std::logic_error);
   // Integral SUM always targets INT64.
   EXPECT_THROW((qep::bounded_hash_aggregate_build_task{
-                 0,
-                 {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-                 {int64_type, int32_type},
-                 4}),
+                 0, {cudf::aggregation::SUM, 1}, {int64_type, int32_type}, 4}),
                std::logic_error);
   // The bound must be positive.
   EXPECT_THROW((qep::bounded_hash_aggregate_build_task{
-                 0,
-                 {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-                 {int64_type, int64_type},
-                 0}),
+                 0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 0}),
                std::logic_error);
   // The load factor must be in (0, 1].
   EXPECT_THROW((qep::bounded_hash_aggregate_build_task{
-                 0,
-                 {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-                 {int64_type, int64_type},
-                 4,
-                 0.0}),
+                 0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 4, 0.0}),
                std::logic_error);
   EXPECT_THROW((qep::bounded_hash_aggregate_build_task{
-                 0,
-                 {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-                 {int64_type, int64_type},
-                 4,
-                 1.5}),
+                 0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 4, 1.5}),
                std::logic_error);
   // COUNT_ALL takes no value column; everything else requires one.
   EXPECT_THROW((qep::bounded_hash_aggregate_build_task{
-                 0,
-                 {cudf::aggregation::COUNT_ALL, 1, std::nullopt, gqe::nullability::nullable},
-                 {int64_type, int32_type},
-                 4}),
+                 0, {cudf::aggregation::COUNT_ALL, 1}, {int64_type, int32_type}, 4}),
                std::logic_error);
-  // Without a value column there is nothing to declare NOT NULL.
-  EXPECT_THROW(
-    (qep::bounded_hash_aggregate_build_task{
-      0,
-      {cudf::aggregation::COUNT_ALL, std::nullopt, std::nullopt, gqe::nullability::not_null},
-      {int64_type, int32_type},
-      4}),
-    std::logic_error);
   EXPECT_THROW((qep::bounded_hash_aggregate_build_task{
-                 0,
-                 {cudf::aggregation::SUM, std::nullopt, std::nullopt, gqe::nullability::nullable},
-                 {int64_type, int64_type},
-                 4}),
+                 0, {cudf::aggregation::SUM, std::nullopt}, {int64_type, int64_type}, 4}),
                std::logic_error);
   // Exactly [key type, aggregate result type].
   EXPECT_THROW(
-    (qep::bounded_hash_aggregate_build_task{
-      0, {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable}, {int64_type}, 4}),
+    (qep::bounded_hash_aggregate_build_task{0, {cudf::aggregation::SUM, 1}, {int64_type}, 4}),
     std::logic_error);
   // The scan's chunk-row target must be positive, and a split must be a valid slice.
   EXPECT_THROW(qep::bounded_hash_aggregate_scan_task{0}, std::logic_error);
@@ -1675,10 +1261,7 @@ TEST(QepBoundedHashAggregateTaskTest, UnsupportedShapesAreRejectedAtConstruction
 TEST(QepBoundedHashAggregateTaskTest, MismatchedChunkSchemaIsRejected)
 {
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    4};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 4};
   gqe::context_reference ctx_ref{};
   auto accumulator = build.initialize(ctx_ref);
 
@@ -1698,10 +1281,7 @@ TEST(QepBoundedHashAggregateTaskTest, MapStateRejectsRowCountAndTableViews)
 {
   std::vector<qep::state_container> const chunks;
   qep::bounded_hash_aggregate_build_task const build{
-    0,
-    {cudf::aggregation::SUM, 1, std::nullopt, gqe::nullability::nullable},
-    {int64_type, int64_type},
-    4};
+    0, {cudf::aggregation::SUM, 1}, {int64_type, int64_type}, 4};
   auto const map = run_build(build, chunks);
 
   EXPECT_THROW(static_cast<void>(qep::get_row_count(map)), std::logic_error);

@@ -124,7 +124,4 @@ message PeerInfo {
   string grpc_address = 3;
 }
 message SetPeerInfoRequest { repeated PeerInfo peers = 1; }
-message SetPeerInfoResponse {
-  bool success = 1;
-  string error_message = 2;
-}
+message SetPeerInfoResponse { bool success = 1; }

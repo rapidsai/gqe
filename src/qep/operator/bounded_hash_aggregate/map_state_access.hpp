@@ -35,7 +35,7 @@
 
 namespace gqe {
 namespace qep {
-namespace bounded_hash_aggregate::detail {
+namespace bounded_hash_aggregate_detail {
 
 /**
  * @brief Host-side access to the map state shared by the build and scan tasks.
@@ -95,6 +95,6 @@ struct control_region {
   return region;
 }
 
-}  // namespace bounded_hash_aggregate::detail
+}  // namespace bounded_hash_aggregate_detail
 }  // namespace qep
 }  // namespace gqe

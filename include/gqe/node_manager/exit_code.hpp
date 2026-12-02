@@ -43,9 +43,6 @@ enum value : std::uint8_t {
   /// The shared memory became unrecoverable. The node manager must be restarted and every table
   /// reloaded.
   shared_memory_unrecoverable = 101,
-  /// The task managers could not be brought back after a failure, so the node cannot serve. The
-  /// node manager must be restarted and every table reloaded.
-  task_managers_unavailable = 102,
 };
 
 namespace detail {
@@ -60,8 +57,7 @@ constexpr bool values_are_distinct(value code)
   switch (code) {
     case success:
     case failure:
-    case shared_memory_unrecoverable:
-    case task_managers_unavailable: break;
+    case shared_memory_unrecoverable: break;
   }
   return true;
 }

@@ -78,29 +78,38 @@ bool is_supported_perfect_hash_join_key_type(cudf::type_id type) noexcept
 namespace {
 
 /**
- * @brief Retains compacted build chunks until the build relation is finalized.
+ * @brief Retains build chunks until the build relation is finalized.
  *
- * `next` may append chunks concurrently from multiple host threads, each under `mutex`. `finalize`
- * runs after all `next` calls complete and therefore reads `chunks` without locking.
+ * `next` may append chunks concurrently from multiple host threads. It fixes and validates the
+ * masked/unmasked form under `mutex` before materialization, then locks again to append one
+ * complete prepared chunk. `finalize` runs after all `next` calls complete and therefore reads
+ * `chunks` without locking.
  */
 struct build_accumulator : public task_private_state {
-  std::mutex mutex;                     ///< Protects every mutation of `chunks`.
+  std::mutex mutex;  ///< Protects `has_mask` and every mutation of `chunks`.
+
+  std::optional<bool> has_mask;  ///< Fixed relation-mask form after the first validated input.
+
   std::vector<state_container> chunks;  ///< Complete retained chunks in append order.
 };
 
 /**
- * @brief Owns the finalized build relation and equality-key indices.
+ * @brief Owns the finalized build relation, valid mask, and equality-key indices.
  *
  * An empty build-column container means that the build fold received no chunks. A schema-bearing
  * zero-row build retains one owning state per concatenated build column and is therefore non-empty.
- * The build relation never has a valid mask because `next` compacts masked input.
+ * When present, the valid mask is an owning, non-nullable BOOL8 column. Null input-mask entries are
+ * converted to `false` because the perfect hash reads the mask values directly without consulting
+ * cuDF null validity.
  */
 class build_state : public task_private_state {
  public:
   build_state(state_container build_column_states,
+              shared_state mask,
               detail::join_materialized_column_layout column_layout,
               std::vector<cudf::size_type> build_key_indices)
     : _build_column_states{std::move(build_column_states)},
+      _mask{std::move(mask)},
       _column_layout{std::move(column_layout)},
       _build_key_indices{std::move(build_key_indices)}
   {
@@ -126,6 +135,14 @@ class build_state : public task_private_state {
     return state_container_view(_build_column_states);
   }
 
+  [[nodiscard]] std::optional<cudf::column_view> mask() const
+  {
+    if (_mask == nullptr) { return std::nullopt; }
+    auto const view = to_valid_mask_view(_mask);
+    GQE_EXPECTS(view.has_value(), "build_state: mask state is invalid");
+    return view;
+  }
+
   [[nodiscard]] std::vector<cudf::size_type> const& build_key_indices() const noexcept
   {
     return _build_key_indices;
@@ -138,11 +155,14 @@ class build_state : public task_private_state {
 
   void order_deallocation_after_stream_use(query_stream const& stream_handle) const
   {
-    qep::order_deallocation_after_stream_use(_build_column_states, stream_handle);
+    state_container dependencies(_build_column_states);
+    if (_mask != nullptr) { dependencies.push_back(_mask); }
+    qep::order_deallocation_after_stream_use(dependencies, stream_handle);
   }
 
  private:
   state_container _build_column_states;
+  shared_state _mask;
   detail::join_materialized_column_layout _column_layout;
   std::vector<cudf::size_type> _build_key_indices;
 };
@@ -191,11 +211,20 @@ void perfect_hash_join_build_task::next(state_container_view inputs,
   GQE_EXPECTS(logical->num_columns() == _column_layout.logical_column_count(),
               "perfect_hash_join_build_task::next: input logical width differs from configuration");
 
-  // Compacting here keeps masked-out rows out of the broadcast input that every probe reads.
+  auto& state               = get_task_private_state<build_accumulator>(accumulator, 0);
+  bool const input_has_mask = logical->valid_mask().has_value();
+  {
+    std::scoped_lock const guard{state.mutex};
+    GQE_EXPECTS(!state.has_mask.has_value() || *state.has_mask == input_has_mask,
+                "perfect_hash_join_build_task::next: mixed masked/unmasked chunks are unsupported");
+    state.has_mask = input_has_mask;
+  }
+
   column_materialization materialized =
-    materialize_compacted_columns(*logical, _column_layout.logical_indices(), stream_handle, mr);
-  auto chunk  = std::move(materialized).release_column_states();
-  auto& state = get_task_private_state<build_accumulator>(accumulator, 0);
+    materialize_columns(*logical, _column_layout.logical_indices(), stream_handle, mr);
+  auto chunk = std::move(materialized).release_column_states();
+  if (auto const* mask = logical->valid_mask_state()) { chunk.insert(chunk.begin(), *mask); }
+
   std::scoped_lock const guard{state.mutex};
   state.chunks.push_back(std::move(chunk));
 }
@@ -205,6 +234,7 @@ state_container perfect_hash_join_build_task::finalize(state_container&& accumul
                                                        query_stream const& stream_handle,
                                                        rmm::device_async_resource_ref mr) const
 {
+  auto const stream = stream_handle.ref();
   utility::nvtx_scoped_range range{"qep::perfect_hash_join_build_task::finalize"};
   GQE_EXPECTS(accumulator.size() == 1,
               "perfect_hash_join_build_task::finalize: expected exactly one accumulator state");
@@ -215,9 +245,22 @@ state_container perfect_hash_join_build_task::finalize(state_container&& accumul
     build_column_states =
       state_container_builder().add_state(std::move(*concatenated.table), stream_handle).build();
   }
+  shared_state mask;
+  if (concatenated.mask.has_value()) {
+    if (concatenated.mask->nullable()) {
+      cudf::numeric_scalar<bool> const false_value{false, true, stream, mr};
+      mask = make_shared_state(state_kind::valid_mask{cudf::replace_nulls(
+                                 concatenated.mask->view(), false_value, stream, mr)},
+                               stream_handle);
+    } else {
+      mask = make_shared_state(
+        state_kind::valid_mask{std::make_unique<cudf::column>(std::move(*concatenated.mask))},
+        stream_handle);
+    }
+  }
 
   auto finalized_state = std::make_unique<build_state>(
-    std::move(build_column_states), _column_layout, _build_key_indices);
+    std::move(build_column_states), std::move(mask), _column_layout, _build_key_indices);
   return state_container_builder()
     .add_state(state_kind::task_private{std::move(finalized_state)})
     .build();
@@ -325,8 +368,7 @@ std::optional<state_container> perfect_hash_join_probe_task::next(
       stream_handle);
     probe_mask = *to_valid_mask_view(normalized_probe_mask_state);
   }
-  // The build relation is compacted, so only the probe side can carry a mask.
-  cudf::column_view const build_mask{};
+  auto const build_mask = build.mask().value_or(cudf::column_view{});
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> build_matches;
   std::unique_ptr<rmm::device_uvector<cudf::size_type>> probe_matches;
   if (_build_input == perfect_hash_join_build_input::materialized) {

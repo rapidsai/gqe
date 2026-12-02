@@ -140,7 +140,7 @@ class QepGatherIntegrationTest : public gqe::test::BaseFixture {
   gqe::context_reference ctx_ref;
 };
 
-TEST_F(QepGatherIntegrationTest, StatelessTransformAdapterPublishesOrdinaryTable)
+TEST_F(QepGatherIntegrationTest, OptionalTransformAdapterPublishesOrdinaryTable)
 {
   auto emitter =
     std::make_shared<gqe::iterate_adapter_task>(ctx_ref,
@@ -149,7 +149,7 @@ TEST_F(QepGatherIntegrationTest, StatelessTransformAdapterPublishesOrdinaryTable
                                                 std::vector<std::shared_ptr<gqe::task>>{},
                                                 std::make_unique<masked_emitter_task>());
   emitter->execute();
-  auto gather = std::make_shared<gqe::stateless_transform_adapter_task>(
+  auto gather = std::make_shared<gqe::optional_transform_adapter_task>(
     ctx_ref,
     1,
     0,
@@ -205,7 +205,7 @@ TEST_F(QepGatherIntegrationTest, GatherAdapterPublishesMixedIndirectStateAsTable
                                                 std::vector<std::shared_ptr<gqe::task>>{},
                                                 std::make_unique<indirect_emitter_task>());
   emitter->execute();
-  auto gather = std::make_shared<gqe::stateless_transform_adapter_task>(
+  auto gather = std::make_shared<gqe::optional_transform_adapter_task>(
     ctx_ref,
     1,
     0,

@@ -296,17 +296,15 @@ struct task_ptr_equal {
  *
  * # Semantics
  *
- * The `stateless_transform_task` keeps no state across `next` calls. It takes an input stream and
- * produces an output stream. Each output carries at least the schema, even when no rows remain.
- * The optional return of `next` follows the early-exit protocol documented in `task`, in which
- * `std::nullopt` signals an early exit.
+ * The `optional_transform_task` is stateless. It takes an input stream and produces an output
+ * stream. The optional return of `next` follows the early-exit protocol documented in `task`.
  *
  * # Use Case Examples
  *
  * - Filter.
  * - Project.
  */
-class stateless_transform_task : public task {
+class optional_transform_task : public task {
  public:
   void accept(qep_visitor& visitor) const override;
 

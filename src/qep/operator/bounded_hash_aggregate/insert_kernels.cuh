@@ -23,7 +23,6 @@
 #include "map_storage.cuh"
 
 #include <gqe/qep/shapes/keyed_accumulator.hpp>
-#include <gqe/types.hpp>
 #include <gqe/utility/cuda.hpp>
 
 #include <cuda/std/array>
@@ -40,7 +39,7 @@
 
 namespace gqe {
 namespace qep {
-namespace bounded_hash_aggregate::detail {
+namespace bounded_hash_aggregate_detail {
 
 namespace cg = cooperative_groups;
 
@@ -295,30 +294,20 @@ __device__ __forceinline__ int64_t probe_and_fill(map_storage_ref<Key, Value> co
 /**
  * @brief Aggregate one input chunk into the map.
  *
- * A grid-stride loop runs over the chunk's rows, with whole warp tiles active so that tile
- * collectives stay convergent.
+ * Grid-stride loop over the chunk's rows, whole warp tiles active so tile collectives stay
+ * convergent. Per row:
  *
- * # Per-row Handling
+ *  - rows excluded by the valid-row mask are skipped;
+ *  - NULL-key and sentinel-key rows combine into their out-of-band accumulators;
+ *  - remaining rows pre-aggregate within the warp tile (`match_any` groups equal keys, a
+ *    rank-based shuffle reduction combines their contributions in registers), and only the
+ *    group leader probes the map and issues one atomic;
+ *  - null values contribute the identity and do not mark the group's value valid.
  *
- *  - Rows excluded by the valid-row mask are skipped.
- *  - NULL-key and sentinel-key rows combine into their out-of-band accumulators.
- *  - The remaining rows pre-aggregate within the warp tile. `match_any` groups equal keys, and
- *    only the group leader probes the map and issues one atomic.
- *  - NULL values contribute the identity and do not mark the group's value as non-null.
- *
- * # Bound Violation
- *
- * A leader whose probe exhausts the map sets the bound-violation flag and drops the row. The
- * build task's `finalize` turns the flag into an error.
- *
- * # NOT NULL Values
- *
- * Under `N == nullability::not_null`, every selected row has a non-null value. The kernel then
- * reads no value null mask and writes no value validity, so `value_validity` is unused.
- *
- * @tparam N Declared nullability of the value column, and of the ARGMIN/ARGMAX payload column.
+ * A leader whose probe exhausts the map sets the bound-violation flag and drops the row.
+ * The build task's `finalize` turns the flag into an error.
  */
-template <typename Key, typename Input, typename Value, cudf::aggregation::Kind K, nullability N>
+template <typename Key, typename Input, typename Value, cudf::aggregation::Kind K>
 __global__ void insert_kernel(map_storage_ref<Key, Value> storage,
                               map_probing_scheme<Key> probing_scheme,
                               uint8_t* value_validity,
@@ -329,10 +318,6 @@ __global__ void insert_kernel(map_storage_ref<Key, Value> storage,
   constexpr Key empty_key = cuda::std::numeric_limits<Key>::max();
   constexpr bool is_count =
     K == cudf::aggregation::COUNT_VALID || K == cudf::aggregation::COUNT_ALL;
-  constexpr bool carries_payload = K == cudf::aggregation::ARGMIN || K == cudf::aggregation::ARGMAX;
-  // Only a result that can be NULL writes value validity (see `tracks_value_validity` in the
-  // build task).
-  constexpr bool result_may_be_null = !is_count && N == nullability::nullable;
   // Contributions, the warp reduction, and the out-of-band groups use the accumulation type.
   using Accumulation = accumulation_t<Value>;
 
@@ -370,44 +355,40 @@ __global__ void insert_kernel(map_storage_ref<Key, Value> storage,
     }
     bool const inserts = selected && !oob;
 
-    // Whether the row's value is valid. COUNT_ALL counts every row, and a value column declared
-    // NOT NULL has no null mask to consult.
-    bool value_valid = false;
+    // The row's contribution. A null value contributes the identity and stays invalid;
+    // COUNT_VALID contributes its validity, COUNT_ALL always contributes one.
+    bool value_valid          = false;
+    Accumulation contribution = identity_value<Accumulation, K>();
     if (selected) {
-      if constexpr (K == cudf::aggregation::COUNT_ALL || N == nullability::not_null) {
-        value_valid = true;
+      if constexpr (K == cudf::aggregation::COUNT_ALL) {
+        value_valid  = true;
+        contribution = Accumulation{1};
       } else {
         value_valid =
           args.value_null_mask == nullptr ||
           cudf::bit_is_set(args.value_null_mask,
                            static_cast<cudf::size_type>(args.value_mask_offset + index));
-        if constexpr (carries_payload) {
-          // A NULL payload excludes the row, like a NULL ordering value: the winner's payload
-          // validity cannot travel in the 16-byte pair, so a NULL payload cannot be carried.
+        if constexpr (K == cudf::aggregation::COUNT_VALID) {
+          contribution = value_valid ? Accumulation{1} : Accumulation{0};
+        } else if constexpr (K == cudf::aggregation::ARGMIN || K == cudf::aggregation::ARGMAX) {
+          // The ordering value comes from the value column, the carried payload from the
+          // payload column, read as raw 8-byte values. A NULL payload excludes the row, like
+          // a NULL ordering value: the winner's payload validity cannot travel in the
+          // 16-byte pair, so a NULL payload cannot be carried.
           if (value_valid && args.payload_null_mask != nullptr) {
             value_valid =
               cudf::bit_is_set(args.payload_null_mask,
                                static_cast<cudf::size_type>(args.payload_mask_offset + index));
           }
-        }
-      }
-    }
-
-    // The row's contribution. A null value contributes the identity, and the counts contribute
-    // one per valid row.
-    Accumulation contribution = identity_value<Accumulation, K>();
-    if (value_valid) {
-      if constexpr (is_count) {
-        contribution = Accumulation{1};
-      } else if constexpr (carries_payload) {
-        // The ordering value comes from the value column, the carried payload from the payload
-        // column, read as raw 8-byte values.
-        contribution = Accumulation{args.values[index], args.payload[index]};
-      } else {
-        contribution = widen<Input, Accumulation>(args.values[index]);
-        // SUM_OF_SQUARES squares after widening, then reuses the SUM combine path.
-        if constexpr (K == cudf::aggregation::SUM_OF_SQUARES) {
-          contribution = contribution * contribution;
+          if (value_valid) { contribution = Accumulation{args.values[index], args.payload[index]}; }
+        } else {
+          if (value_valid) {
+            contribution = widen<Input, Accumulation>(args.values[index]);
+            // SUM_OF_SQUARES squares after widening, then reuses the SUM combine path.
+            if constexpr (K == cudf::aggregation::SUM_OF_SQUARES) {
+              contribution = contribution * contribution;
+            }
+          }
         }
       }
     }
@@ -424,7 +405,7 @@ __global__ void insert_kernel(map_storage_ref<Key, Value> storage,
       } else {
         if (value_valid) {
           atomic_combine<Accumulation, K>(accumulator, contribution);
-          if constexpr (result_may_be_null) { group->value_valid = 1; }
+          group->value_valid = 1;
         }
       }
     }
@@ -433,13 +414,8 @@ __global__ void insert_kernel(map_storage_ref<Key, Value> storage,
     // large win on clustered input.
     unsigned const peers = tile.match_any(key);
     auto const rank      = static_cast<unsigned>(cuda::std::popcount(peers & lanemask_lt));
-    // A leader combines only when some lane of its group holds a non-null value. When the result
-    // cannot be NULL, every inserting lane's value is non-null, so the leader's group has one.
-    bool group_has_valid_value = true;
-    if constexpr (result_may_be_null) {
-      group_has_valid_value = (tile.ballot(inserts && value_valid) & peers) != 0u;
-    }
-    Accumulation const combined = warp_group_reduce<Accumulation, K>(
+    bool const group_has_valid_value = (tile.ballot(inserts && value_valid) & peers) != 0u;
+    Accumulation const combined      = warp_group_reduce<Accumulation, K>(
       tile, peers, inserts ? contribution : identity_value<Accumulation, K>(), rank);
 
     if (rank == 0 && inserts) {
@@ -452,30 +428,33 @@ __global__ void insert_kernel(map_storage_ref<Key, Value> storage,
         if (combined != Value{0}) {
           atomic_add_value(slot_layout<Key, Value>::value_ptr(storage.data(), slot), combined);
         }
-      } else if (group_has_valid_value) {
-        if constexpr (std::is_same_v<Value, split_sum128>) {
+      } else if constexpr (std::is_same_v<Value, split_sum128>) {
+        if (group_has_valid_value) {
           split_sum_add(slot_layout<Key, Value>::value_ptr(storage.data(), slot),
                         wrap_counters + slot,
                         combined);
-        } else {
+          value_validity[slot] = uint8_t{1};
+        }
+      } else {
+        if (group_has_valid_value) {
           atomic_combine<Value, K>(slot_layout<Key, Value>::value_ptr(storage.data(), slot),
                                    combined);
+          value_validity[slot] = uint8_t{1};
         }
-        if constexpr (result_may_be_null) { value_validity[slot] = uint8_t{1}; }
       }
     }
   }
 }
 
-template <typename Key, typename Input, typename Value, cudf::aggregation::Kind K, nullability N>
+template <typename Key, typename Input, typename Value, cudf::aggregation::Kind K>
 void launch_insert(keyed_accumulator_state& map,
                    insert_column_args<Key, Input> const& args,
                    cuda::stream_ref stream)
 {
   auto& storage = static_cast<typed_map_storage<Key, Value>&>(map.storage()).storage();
   auto const grid_size =
-    utility::detect_launch_grid_size(insert_kernel<Key, Input, Value, K, N>, launch_block_size);
-  insert_kernel<Key, Input, Value, K, N>
+    utility::detect_launch_grid_size(insert_kernel<Key, Input, Value, K>, launch_block_size);
+  insert_kernel<Key, Input, Value, K>
     <<<grid_size, launch_block_size, 0, stream.get()>>>(storage.ref(),
                                                         map_probing_scheme<Key>{},
                                                         map.value_validity(),
@@ -485,6 +464,6 @@ void launch_insert(keyed_accumulator_state& map,
   GQE_CUDA_TRY(cudaPeekAtLastError());
 }
 
-}  // namespace bounded_hash_aggregate::detail
+}  // namespace bounded_hash_aggregate_detail
 }  // namespace qep
 }  // namespace gqe

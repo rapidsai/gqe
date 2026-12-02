@@ -35,7 +35,7 @@
 
 namespace gqe {
 namespace qep {
-namespace bounded_hash_aggregate::detail {
+namespace bounded_hash_aggregate_detail {
 
 /**
  * @brief cuco-typed storage of the bounded hash aggregate map.
@@ -160,6 +160,6 @@ std::unique_ptr<keyed_accumulator_storage> make_map_storage(int64_t group_count_
   return std::make_unique<typed_map_storage<Key, Value>>(extent, stream, mr);
 }
 
-}  // namespace bounded_hash_aggregate::detail
+}  // namespace bounded_hash_aggregate_detail
 }  // namespace qep
 }  // namespace gqe

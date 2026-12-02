@@ -39,6 +39,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <array>
@@ -314,7 +315,8 @@ TEST(SharedSegmentTest, CreateAppliesPermissionsDespiteUmask)
   permissions.set_permissions(0660);
   {
     umask_guard const mask(077);
-    gqe::shared_segment const segment(gqe::create_only, name, segment_bytes, policy, permissions);
+    gqe::shared_segment const segment(
+      gqe::create_only, name, segment_bytes, policy, std::nullopt, permissions);
   }
 
   boost::interprocess::shared_memory_object object(
@@ -746,6 +748,50 @@ TEST_F(SharedSegmentNumaTest, BoundPolicyCreatesAndAttaches)
   EXPECT_EQ(*found.first, 42);
   creator.destroy_ptr(value);
   EXPECT_TRUE(creator.all_memory_deallocated());
+}
+
+TEST_F(SharedSegmentNumaTest, StrictNodeBoundBindsEveryPageToTheChosenNode)
+{
+  constexpr char name[] = "gqe_shared_segment_test_strict_node_bound";
+  shm_name_guard guard(name);
+  constexpr auto bound = gqe::segment_layout_policy_type::strict_node_bound;
+  auto const chosen    = gqe::cpu_set(nodes.back());
+  gqe::shared_segment creator(gqe::create_only, name, segment_bytes, bound, chosen);
+  gqe::shared_segment opener(gqe::open_only, name, gqe::shared_segment::registration_policy::none);
+
+  auto const page   = gqe::page_kind{gqe::page_kind::system_default}.size();
+  auto const header = gqe::shared_segment_manager::header_bytes(page, 1, 1);
+  auto* const base  = static_cast<std::byte*>(creator.get_address());
+  numa_mask binding(numa_allocate_nodemask(), numa_bitmask_free);
+  // Every page of the arena, which starts after the header. The header pages are not bound.
+  for (auto offset = header; offset < segment_bytes; offset += page) {
+    int mode = -1;
+    ASSERT_EQ(::get_mempolicy(&mode, binding->maskp, binding->size, base + offset, MPOL_F_ADDR), 0)
+      << std::strerror(errno);
+    EXPECT_EQ(mode, MPOL_BIND);
+    EXPECT_EQ(numa_bitmask_weight(binding.get()), 1);
+    EXPECT_TRUE(numa_bitmask_isbitset(binding.get(), nodes.back()));
+    // On a host with one eligible node this location check cannot fail, and the policy check
+    // above is the one that matters.
+    int actual = -1;
+    ASSERT_EQ(::get_mempolicy(&actual, nullptr, 0, base + offset, MPOL_F_ADDR | MPOL_F_NODE), 0)
+      << std::strerror(errno);
+    ASSERT_EQ(actual, nodes.back()) << "offset " << offset;
+  }
+}
+
+TEST_F(SharedSegmentNumaTest, StrictNodeBoundRejectsAnUnpermittedNode)
+{
+  constexpr char name[] = "gqe_shared_segment_test_strict_node_bound_rejected";
+  shm_name_guard guard(name);
+  constexpr auto bound = gqe::segment_layout_policy_type::strict_node_bound;
+  // The highest node id a node set can hold has no CPUs on any test host.
+  gqe::cpu_set const unpermitted(gqe::cpu_set::max_count - 1);
+  ASSERT_EQ(std::ranges::count(nodes, gqe::cpu_set::max_count - 1), 0);
+  EXPECT_THROW(gqe::shared_segment(gqe::create_only, name, segment_bytes, bound, unpermitted),
+               std::invalid_argument);
+  // The layout is rejected before the object exists, so no stale object is left.
+  EXPECT_NE(::access((std::string{"/dev/shm/"} + name).c_str(), F_OK), 0);
 }
 
 TEST_F(SharedSegmentNumaTest, PagesResideOnEachArenasBoundNode)

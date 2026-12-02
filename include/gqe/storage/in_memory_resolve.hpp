@@ -71,7 +71,7 @@ class table_provider;
  * `next()` is externally thread-safe. Each call operates only on its own input chunk and the
  * provider's thread-safe-for-readers lookup.
  */
-class in_memory_resolve_task final : public qep::stateless_transform_task {
+class in_memory_resolve_task final : public qep::optional_transform_task {
  public:
   /**
    * @brief Construct an in-memory resolve task.
@@ -87,7 +87,7 @@ class in_memory_resolve_task final : public qep::stateless_transform_task {
                          std::vector<cudf::data_type> output_data_types);
 
   /**
-   * @copydoc gqe::qep::stateless_transform_task::next
+   * @copydoc gqe::qep::optional_transform_task::next
    */
   [[nodiscard]] std::optional<qep::state_container> next(
     qep::state_container_view inputs,

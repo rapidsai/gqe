@@ -33,18 +33,18 @@ namespace qep {
 /**
  * @brief Per-chunk general hash aggregate (the first apply in apply-concat-apply).
  *
- * This stateless transform accepts every column-bearing `logical_table_view` shape and always emits
- * an owning, unmasked regular table shaped as `[keys..., partial aggregates...]`. It materializes
- * the unique union of grouping keys and aggregate values, then remaps configured logical indices to
- * materialized table indices. False and null entries in a QEP valid mask both exclude the
- * corresponding row. Input column nulls retain cuDF group-by semantics.
+ * This stateless optional transform accepts every column-bearing `logical_table_view` shape and
+ * always emits an owning, unmasked regular table shaped as `[keys..., partial aggregates...]`. It
+ * materializes the unique union of grouping keys and aggregate values, then remaps configured
+ * logical indices to materialized table indices. False and null entries in a QEP valid mask both
+ * exclude the corresponding row. Input column nulls retain cuDF group-by semantics.
  *
  * `next` is safe to call concurrently from different host threads and CUDA streams. The task stores
  * immutable configuration only. The group-by aggregation may synchronize the supplied stream to
  * size internal storage and select its execution path. All GPU work uses that stream, and the
  * supplied memory resource is propagated to allocation APIs.
  */
-class hash_partial_aggregate_task : public stateless_transform_task {
+class hash_partial_aggregate_task : public optional_transform_task {
  public:
   /**
    * @brief Construct a partial general hash aggregate task.
@@ -64,7 +64,7 @@ class hash_partial_aggregate_task : public stateless_transform_task {
     std::vector<cudf::size_type> key_indices,
     std::vector<std::pair<cudf::aggregation::Kind, cudf::size_type>> value_indices);
 
-  /** @copydoc gqe::qep::stateless_transform_task::next */
+  /** @copydoc gqe::qep::optional_transform_task::next */
   [[nodiscard]] std::optional<state_container> next(
     state_container_view inputs,
     context_reference ctx_ref,

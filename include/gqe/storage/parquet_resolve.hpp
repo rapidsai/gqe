@@ -78,7 +78,7 @@ class parquet_reference;
  * `next()` is externally thread-safe. Each call operates only on its own input chunk and the
  * cache's thread-safe lookup.
  */
-class parquet_resolve_task final : public qep::stateless_transform_task {
+class parquet_resolve_task final : public qep::optional_transform_task {
  public:
   /**
    * @brief Construct a Parquet resolve task.
@@ -97,7 +97,7 @@ class parquet_resolve_task final : public qep::stateless_transform_task {
                        std::optional<hive_pruner_options> pruner = std::nullopt);
 
   /**
-   * @copydoc gqe::qep::stateless_transform_task::next
+   * @copydoc gqe::qep::optional_transform_task::next
    */
   [[nodiscard]] std::optional<qep::state_container> next(
     qep::state_container_view inputs,

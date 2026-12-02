@@ -116,3 +116,42 @@ TEST(StatisticsSerdesTest, RoundTripPreservesColumnCounts)
   EXPECT_EQ(out.column_stats.size(), original.column_stats.size());
   EXPECT_EQ(out.num_rows, original.num_rows);
 }
+
+/**
+ * @brief A round trip keeps every compression unit with its candidates, and an uncompressed unit
+ * without a backend.
+ */
+TEST(StatisticsSerdesTest, RoundTripPreservesCompressionUnits)
+{
+  gqe::table_statistics original;
+  original.unit_stats = {
+    {.column_id         = 1,
+     .part              = gqe::column_part::offsets,
+     .row_group         = 7,
+     .element_type      = cudf::type_id::INT32,
+     .format            = gqe::compression_format::lz4,
+     .backend           = gqe::decompression_backend::de,
+     .uncompressed_size = 400,
+     .compressed_size   = 100,
+     .candidates        = {{gqe::compression_format::lz4, gqe::decompression_backend::de, 100},
+                           {gqe::compression_format::ans, gqe::decompression_backend::sm, 120}}},
+    {.column_id = 2, .part = gqe::column_part::null_mask, .uncompressed_size = 8}};
+
+  auto const out =
+    gqe::rpc::deserialize_table_statistics(gqe::rpc::serialize_table_statistics(original));
+  ASSERT_EQ(out.unit_stats.size(), 2u);
+  auto const& unit = out.unit_stats[0];
+  EXPECT_EQ(unit.column_id, 1u);
+  EXPECT_EQ(unit.part, gqe::column_part::offsets);
+  EXPECT_EQ(unit.row_group, 7u);
+  EXPECT_EQ(unit.element_type, cudf::type_id::INT32);
+  EXPECT_EQ(unit.format, gqe::compression_format::lz4);
+  EXPECT_EQ(unit.backend, gqe::decompression_backend::de);
+  EXPECT_EQ(unit.uncompressed_size, 400);
+  EXPECT_EQ(unit.compressed_size, 100);
+  ASSERT_EQ(unit.candidates.size(), 2u);
+  EXPECT_EQ(unit.candidates[1].format, gqe::compression_format::ans);
+  EXPECT_EQ(unit.candidates[1].backend, gqe::decompression_backend::sm);
+  EXPECT_EQ(unit.candidates[1].compressed_size, 120);
+  EXPECT_FALSE(out.unit_stats[1].backend.has_value());
+}

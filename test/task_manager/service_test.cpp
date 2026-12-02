@@ -329,9 +329,6 @@ TEST_F(TaskManagerServiceTest, FailedSetPeerInfoFailsStop)
   gqe::proto::SetPeerInfoResponse response;
   ASSERT_TRUE(set_peer_info(response).ok());
   EXPECT_FALSE(response.success());
-  // The reason reaches the node manager in the response, so that it can report why bootstrap
-  // failed.
-  EXPECT_NE(response.error_message().find("injected SetPeerInfo failure"), std::string::npos);
 
   EXPECT_EQ(svc.state(), task_manager_state::stopping);
   std::scoped_lock guard(mutex);
@@ -362,28 +359,19 @@ namespace {
  */
 class TaskManagerServicePoisoningTest : public TaskManagerServiceTest {
  protected:
-  // Poisoning is sticky for the process, and only a build with the CMake option
-  // `GQE_ENABLE_FAULT_INJECTION` can clear it between tests, so without the option these tests
-  // skip.
   void SetUp() override
   {
-#ifndef GQE_ENABLE_FAULT_INJECTION
-    GTEST_SKIP() << "Needs a build configured with -DGQE_ENABLE_FAULT_INJECTION=ON";
-#else
     gqe::detail::reset_shared_memory_poisoned_for_testing();
     TaskManagerServiceTest::SetUp();
     bootstrap();
     release_refreshes();
     svc.on_refresh_stats([this](auto&&...) { refresh_behavior(); });
-#endif
   }
 
   void TearDown() override
   {
-#ifdef GQE_ENABLE_FAULT_INJECTION
     gqe::detail::reset_shared_memory_poisoned_for_testing();
     TaskManagerServiceTest::TearDown();
-#endif
   }
 
   /// Call RefreshStatsTables with an empty, well-formed request.

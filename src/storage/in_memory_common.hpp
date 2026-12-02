@@ -18,6 +18,7 @@
 #pragma once
 
 #include <gqe/storage/in_memory.hpp>
+#include <gqe/storage/pruning.hpp>
 
 #include <cudf/types.hpp>
 
@@ -28,48 +29,73 @@
 
 namespace gqe::storage::detail {
 
+/// The in-memory compression configuration of the session parameters @p opt_params.
+[[nodiscard]] compression::configuration make_compression_config(
+  optimization_parameters const& opt_params);
+
+/// Whether @p config can store columns compressed: a format is configured or selection is on.
+[[nodiscard]] bool stores_compressed(compression::configuration const& config);
+
 /**
- * @brief Construct the in-memory compression configuration from query parameters.
+ * @brief Reject a non-positive @p partition_size when @p config stores columns compressed, since
+ * compressed-sliced storage partitions every column by it. Both write tasks call this on entry.
+ *
+ * @throws std::invalid_argument if the partition size is not positive.
  */
-[[nodiscard]] compression::configuration make_compression_configuration(
-  query_context const& query_ctx);
+void require_partition_size_for_compressed_storage(compression::configuration const& config,
+                                                   cudf::size_type partition_size);
 
 /**
  * @brief Select the physical storage layout for a column.
  */
 [[nodiscard]] column_layout pick_column_layout(cudf::column_view const& column,
-                                               compression_format configured_format,
+                                               compression::configuration const& config,
                                                cuda::stream_ref stream);
 
 /**
  * @brief Materialize and append one process-local row group.
+ *
+ * @param row_group Position of the row group among those its write produces.
+ * @param plan The formats a replayed plan gives the units of the table, or null.
+ * @param compute_mr Device memory resource for the compression work of the row group.
+ * @param host_compute_mr Host memory resource for the compression work the CPU runs.
  */
 [[nodiscard]] std::optional<table_statistics> write_row_group(
   in_memory_table::row_group_appender& row_group_appender,
   cudf::table_view input_table,
   rmm::device_async_resource_ref memory_resource,
-  memory_kind::type memory_kind,
   std::vector<cudf::size_type> const& column_indexes,
   std::vector<cudf::data_type> const& data_types,
   compression::configuration const& compression_config,
   cudf::size_type partition_size,
-  cuda::stream_ref stream);
+  size_t row_group,
+  optimizer::table_compression_plan const* plan,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr);
 
 /**
  * @brief Materialize and append one shared-memory row group.
  *
+ * @param row_group Position of the row group among those its write produces.
+ * @param plan The formats a replayed plan gives the units of the table, or null.
+ * @param compute_mr Device memory resource for the compression work of the row group.
+ * @param host_compute_mr Host memory resource for the compression work the CPU runs.
  * @return Statistics for a published row group, or `std::nullopt` when this rank does not publish.
  */
 [[nodiscard]] std::optional<table_statistics> write_row_group(
   shared_in_memory_table::row_group_appender& row_group_appender,
   cudf::table_view input_table,
   rmm::device_async_resource_ref memory_resource,
-  memory_kind::type memory_kind,
   std::vector<cudf::size_type> const& column_indexes,
   std::vector<cudf::data_type> const& data_types,
   compression::configuration const& compression_config,
   cudf::size_type partition_size,
-  cuda::stream_ref stream);
+  size_t row_group,
+  optimizer::table_compression_plan const* plan,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr);
 
 /**
  * @brief Return the logical cuDF type stored by an in-memory column.

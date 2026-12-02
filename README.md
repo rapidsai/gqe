@@ -34,16 +34,7 @@ To use multiple GPUs, raise `--num-gpus`. The node manager spawns one task manag
 
 The node manager opens its TCP port only after all task managers have started and NVSHMEM bootstrap has finished, so a successful TCP connect is a reliable readiness signal.
 
-Choose the shared memory layout with `--shmem-policy`. The default is
-`single_arena_unplaced`, which uses one arena with placement determined by first touch.
-To use one arena bound to each permitted CPU-bearing NUMA node, add
-`--shmem-policy per_node_arenas_bound_overflow` to the node manager command. Allocations
-try the calling thread's node first, then other nodes in increasing NUMA distance.
-
-With the per-node policy, each allocation must fit within one arena. Free space across
-arenas cannot be combined for a single allocation. For example, a 64 GiB segment on
-two CPU-bearing NUMA nodes has roughly 32 GiB per arena, so a 40 GiB allocation fails
-even when the segment is empty.
+Choose the shared memory layout with `--shmem-policy`. The default is `single_arena_unplaced`, which uses one arena with placement determined by first touch. See [Shared memory layout](docs/tuning/shared-memory-layout.md) for the other policies, the `--shmem-nodes` option, and their limits.
 
 To drive the whole workflow from a single terminal, start the node manager in the background, redirect its logs to a file, and wait for the port to open before running clients:
 
@@ -73,17 +64,6 @@ The node manager exits with one of these statuses:
 | 0 | Clean shutdown, including after SIGINT or SIGTERM while serving. |
 | 100 | Any other failure, such as invalid arguments, a startup error, or a signal received before the server started. |
 | 101 | The shared memory became unrecoverable. Restart the node manager and reload the tables. |
-| 102 | The task managers could not be started or restarted after three attempts. Check the task manager logs, then restart the node manager and reload the tables. |
-
-### Task manager failures
-
-The task managers of a node form one group. If one of them exits, reports a fatal CUDA error, or does not answer an operation, the node manager stops the whole group and starts a new one. The shared memory and the loaded tables are kept, with one exception: the group is stopped without a grace period, so the stop can land while a task manager holds a lock in the shared memory, most likely during a `COPY` or `INSERT`. The shared memory is then unrecoverable, and the node manager exits with status 101 instead (see above).
-
-- The operation that was running when the group failed fails with the Flight SQL status `Unavailable`. The node manager does not retry it, because an operation that caused the failure would fail the new task managers too. A client that wants to retry can do so, except for a write that may have changed a table: that table is flagged as unusable (see below), so drop it and load it again before retrying.
-- A query or statement that arrives while the task managers are being replaced waits for the new group instead of failing. The wait ends when the new group is ready, or when the node tears down, which fails it. It is bounded only by the start attempts below, not by a time limit: one attempt can last as long as a bootstrap can take, which is minutes if a task manager hangs, and up to three attempts are made. Size client timeouts accordingly. Queries and statements run one at a time, so the ones queued behind the waiting one, and a `SET`, wait as well.
-- An operation that does not finish within `--query-timeout` fails the same way. The node manager stops the task managers, because a task manager that did not answer may still be running the operation.
-- Starting a group is tried up to three times, one second and then two seconds apart, also at startup. If every attempt fails, the node manager exits with status 102, because it cannot serve anything without task managers.
-- A SIGINT, SIGTERM or SIGHUP that arrives while the task managers are being replaced, after the server is up, does not interrupt the attempt in progress, and the queries that wait for the new group keep the server from stopping. The node manager exits after the attempt ends, which is when the new group is ready and the waiting queries have returned, or when the last attempt has failed and the node tears down. Such a shutdown can therefore take as long as an attempt.
 
 ### Creating tables and loading data
 
@@ -181,14 +161,13 @@ export GQE_CLI=./rust/target/release/gqe-cli
 | GQE_LOG_LEVEL | info | Enable log messages for this level or higher. |
 | GQE_LOG_FILE | — | Write log messages to this file path. |
 | GQE_EXECUTION_BACKEND | legacy_task_graph | Query-graph construction path. Values: `legacy_task_graph` (build the task graph directly) and `qep_task_graph` (lower and normalize a QEP, then adapt it to a task graph). The QEP path does not support multiple task-manager processes. |
-| GQE_SOURCE_READER | oneshot | Storage reader selected during QEP lowering. Values: `oneshot`, `chunked`, and `deferred` (a reference iterator followed by a resolver). `legacy_task_graph` ignores it. `qep_task_graph` rejects `deferred`, and accepts `chunked` but merges each split's chunks into one. |
 | GQE_NUM_WORKERS | 1 | Maximum number of worker threads per stage. |
 | GQE_NUM_PARTITIONS | 8 | Maximum number of read tasks that can be generated for a single table. |
 | GQE_INITIAL_QUERY_MEMORY | 10 GiB | Initial per-query memory pool size (in bytes). Ignored in multi-GPU mode (symmetric memory region is not growable). |
 | GQE_MAX_QUERY_MEMORY | 90% of free device memory | Maximum per-query memory pool size (in bytes). |
-| GQE_TRACK_QUERY_MEMORY | false | Track the query memory pool's peak usage per query, from task-graph construction through execution, above the bytes already allocated when the query starts. The task manager reports it as the `query_memory_peak_bytes` NVTX mark in the `GQE` domain and in a debug log line. Read at task-manager startup. Off by default because, under a CUPTI NVTX subscriber, such as the gqe-bench plugin, every distinct peak value makes each later NVTX event in the process slower, so long single-process runs slow down after tens of thousands of queries. |
 | GQE_INITIAL_TASK_MANAGER_MEMORY | 10 GiB | Initial task-manager memory pool size (in bytes). Used across queries, e.g., for in-memory tables. |
 | GQE_MAX_TASK_MANAGER_MEMORY | unlimited | Maximum task-manager memory pool size (in bytes). |
+| GQE_HOST_COMPUTE_MEMORY_RELEASE_THRESHOLD | 4 GiB | Pinned host memory (in bytes) that the task manager's host compute pool keeps between uses, e.g., for CPU compression scratch. Idle memory above it goes back to the OS at the next synchronization. |
 | GQE_JOIN_USE_HASH_MAP_CACHE | false | Allow multiple join tasks to reuse the same hash map. Either this option or the physical plan can enable caching; false does not override the plan. May increase device-memory usage. |
 | GQE_JOIN_USE_UNIQUE_KEYS | true | Enable the specialized unique-key inner-join algorithm. Use GQE_JOIN_USE_PERFECT_HASH to disable perfect hashing. |
 | GQE_JOIN_USE_PERFECT_HASH | true | Allow perfect hashing for eligible joins when the physical plan also enables it. False disables perfect hashing regardless of the plan. |
@@ -196,8 +175,6 @@ export GQE_CLI=./rust/target/release/gqe-cli
 | GQE_AGGREGATION_USE_PERFECT_HASH | true | Enable perfect hashing for group-by aggregations. |
 | GQE_FILTER_USE_LIKE_SHIFT_AND | true | Use shift-and optimization for LIKE patterns with middle segments ≤ 64 chars. |
 | GQE_USE_AST_JIT | false | Use cuDF JIT evaluation for AST-compatible expressions instead of interpreted AST evaluation. |
-| GQE_USE_LATE_MATERIALIZATION | true | Let the QEP backend keep filter, aggregate-condition, join, and non-terminal Top-K outputs masked or indirect until a consumer materializes them. When false, QEP gathers each such output, and every Top-K output, into an ordinary table at the relation that produces it. Ignored by the legacy backend. |
-| GQE_JOIN_MATERIALIZATION_THRESHOLD | 0.1 | QEP late materialization only. After each join, gather the output columns that reference a relation when the output's row count is strictly below this fraction of that relation's row count, so the output stops pinning the whole relation. For references composed across joins, the relation is the original one, so the ratio is cumulative. Applied after residual filtering. Range `[0, 1]`; `0` disables it. |
 | GQE_READ_USE_ZERO_COPY | true | Enable zero-copy reads for in-memory tables. When disabled, reads copy into a temporary buffer. |
 | GQE_PARQUET_CHUNK_READ_SIZE | 1 GiB | Size in bytes of one output chunk emitted by the chunked Parquet reader. Splits land on Parquet page boundaries. |
 | GQE_PARQUET_PASS_READ_SIZE | 4 GiB | Size in bytes of compressed and decompressed data held in memory while reading a pass of row groups in the chunked Parquet reader. |
@@ -206,17 +183,23 @@ export GQE_CLI=./rust/target/release/gqe-cli
 | GQE_DECIMAL_TYPE | double | Representation for DECIMAL values. Values: `double` (FLOAT64), `decimal` (native fixed-point). |
 | GQE_IN_MEMORY_TABLE_USE_SHARED_MEMORY | false | Use inter-process shared memory for the in-memory table. |
 | GQE_USE_PARTITION_PRUNING | false | Enable partition pruning for in-memory tables. |
+| GQE_USE_COMPILETIME_PRUNING | false | Prune in-memory tables during task graph generation instead of during read-task execution. Fully pruned row groups get no read task. If fewer row groups remain than `min(GQE_NUM_WORKERS, GQE_NUM_PARTITIONS)`, they are split at zone-map partition boundaries; otherwise whole row groups are assigned to read tasks. Pruning itself still requires GQE_USE_PARTITION_PRUNING. |
 | GQE_ZONE_MAP_PARTITION_SIZE | 100000 | Rows per zone-map partition. Setting this to 0 disables zone maps (and therefore partition pruning). |
 | GQE_NUM_SHUFFLE_PARTITIONS | 2 | Number of shuffle partitions for shuffle join. |
 | GQE_COMPRESSION_FORMAT | none | Primary nvCOMP format for in-memory table compression. Values: `none`, `ans`, `lz4`, `snappy`, `cascaded`, `bitpacking` (Cascaded with RLE=0, Delta=0, and Bitpacking enabled; distinct from `bitcomp`), `gdeflate`, `deflate`, `zstd`, `gzip`, `bitcomp`. |
-| GQE_COMPRESSION_RATIO_THRESHOLD | 1.0 | Compression-ratio threshold below which the primary format is skipped and columns are stored uncompressed (or with the secondary format). |
+| GQE_COMPRESSION_RATIO_THRESHOLD | 1.0 | Compression-ratio threshold below which the primary format is skipped and columns are stored uncompressed (or with the secondary format). Not used by `GQE_AUTO_COMPRESSION_SELECTION`. |
 | GQE_COMPRESSION_CHUNK_SIZE | 16 | `n` in 2^n — nvCOMP chunk size in bytes. |
 | GQE_SECONDARY_COMPRESSION_FORMAT | none | Secondary nvCOMP format. Same value set as the primary. |
 | GQE_SECONDARY_COMPRESSION_RATIO_THRESHOLD | 3.0 | Minimum ratio for the secondary format to be considered. |
 | GQE_SECONDARY_COMPRESSION_MULTIPLIER_THRESHOLD | 1.5 | Secondary is used when its ratio is at least this multiple of the primary's. |
-| GQE_DECOMPRESSION_BACKEND | auto | nvCOMP decompression backend. Values: `auto`, `de`, `sm`. |
+| GQE_DECOMPRESSION_BACKEND | auto | nvCOMP decompression backend. Values: `auto`, `de`, `sm`. Under automatic selection `sm` stores only SM-decoded formats and `de` is not implemented. |
 | GQE_USE_CPU_COMPRESSION | false | Use CPU compression for in-memory table compression. |
 | GQE_COMPRESSION_LEVEL | 10 | LZ4 CPU compression level (1–12). Higher values compress better but more slowly. |
+| GQE_AUTO_COMPRESSION_SELECTION | false | Select compression formats with a cost model instead of the ratio thresholds. Requires `GQE_AUTO_COMPRESSION_PROFILE`. Not supported with table snapshots. |
+| GQE_AUTO_COMPRESSION_PROFILE | empty | Calibration profile of the cost model, for example `b200`. See [docs/tuning/automatic-compression-calibration.md](docs/tuning/automatic-compression-calibration.md). |
+| GQE_AUTO_COMPRESSION_MEMCPY_BW_GIBPS | -1, which uses the value of the calibration profile | Host-to-device copy bandwidth automatic selection assumes when costing a candidate's compressed bytes, in GiB/s. -1 uses the value of the profile `GQE_AUTO_COMPRESSION_PROFILE` names. Any other value must be greater than zero. |
+| GQE_AUTO_COMPRESSION_SM_ADVANTAGE | -1, which uses the value of the calibration profile | Ratio of estimated total times by which the SM-decoded representation must beat the engine-decoded one before automatic selection stores it. `1.0` means any speedup wins and `0` means the SM-decoded representation always wins. It does not apply to the comparison with the uncompressed copy. -1 uses the value of the profile `GQE_AUTO_COMPRESSION_PROFILE` names. Any other value must not be negative. |
+| GQE_COMPRESSION_FORMAT_PLAN_PATH | empty | JSON plan that gives every compression unit its format and backend, replayed instead of choosing them. Requires `GQE_AUTO_COMPRESSION_SELECTION`. See [docs/storage-aware-compression.md](docs/storage-aware-compression.md). |
 | GQE_IN_MEMORY_DUMMY_COPY_MULTIPLIER | 1.0 | Target total copy multiplier for batched memcpy in in-memory read tasks. Must be `>= 1.0`; `1.0` disables extra dummy memcpy work. |
 | GQE_SM_MONITOR_METRIC | warps_active_elapsed | CUPTI PM metric `SmIdleMonitor` samples as the SM-utilization signal. Values: `warps_active_elapsed` measures average resident warps including idle gaps; `warps_active` measures achieved occupancy during active cycles; `cycles_active` measures the fraction of cycles with any active warp; `dram` measures DRAM throughput relative to peak. |
 | GQE_SM_MONITOR_SAMPLE_INTERVAL_NS | 1000000 | `SmIdleMonitor` CUPTI PM sampling period, in nanoseconds (1 ms default). |
@@ -224,6 +207,10 @@ export GQE_CLI=./rust/target/release/gqe-cli
 | GQE_SM_MONITOR_DEBUG | false | Log the first few decoded CUPTI samples, for debugging metric selection. |
 | GQE_SM_MONITOR_TRACE_JSON_FILE | — | Path to the JSON output file. If set, append one record (`{"t_us", "sm_util", "metric"}`) per CUPTI sample for offline analysis. |
 | GQE_SM_MONITOR_TRACE_MAX_ENTRIES | 1000000 | Maximum number of records written to the SM monitor JSON trace before tracing stops. |
+
+#### Automatic compression format selection
+
+With `GQE_AUTO_COMPRESSION_SELECTION`, every buffer of a column without nulls (values, string characters, and string offsets) is compressed with the engine-decoded candidates `lz4` and `snappy`, unless `GQE_DECOMPRESSION_BACKEND` is `sm`, and with the SM-decoded candidates `ans`, `bitcomp`, `bitpacking`, `cascaded`, `lz4`, and `snappy`, skipping those without a calibration curve on the GPU in use and engine formats the engine cannot decode. A column with nulls is stored uncompressed. The fastest representation of each side by estimated copy-plus-decode time competes: the SM-decoded one displaces the engine-decoded one when it is faster by more than the SM advantage, and the winner is kept only if it is also faster than copying the buffer uncompressed. The buffers of one table can therefore end up in different formats, or uncompressed. `GQE_COMPRESSION_FORMAT` need not be set. The compression work runs in device memory and only the kept representation is copied into the table's memory. With `GQE_USE_CPU_COMPRESSION`, the CPU compresses the `lz4` candidates from that device memory.
 
 #### In-memory table serialization
 

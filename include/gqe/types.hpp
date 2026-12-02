@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -98,27 +99,6 @@ enum class perfect_hash_policy : int {
   right,  ///< The right side's join keys cover a PK/UK.
   left,   ///< The left side's join keys cover a PK/UK.
   either  ///< Both sides' join keys cover a PK/UK.
-};
-
-/**
- * @brief Declared nullability of a column.
- *
- * The declaration covers the rows that the relation's valid-row mask selects. An unmasked
- * relation selects every row.
- *
- *  - `not_null` promises that no selected row is NULL. It comes from a schema NOT NULL
- *    constraint or from an optimizer proof, such as an `IS NOT NULL` filter that emits a
- *    valid-row mask.
- *  - An operator may rely on the declaration to omit its NULL handling.
- *  - Data that contradicts the declaration is a metadata bug. The relying operator reports an
- *    error instead of producing a wrong result.
- *
- * The enum is intended to become a member of an engine data type next to `cudf::data_type`,
- * which carries no nullability. Until then, relying operators carry it separately.
- */
-enum class nullability : int {
-  nullable,  ///< The column may hold NULL values. This is the safe default.
-  not_null   ///< The column is declared to hold no NULL value.
 };
 
 /**
@@ -206,6 +186,16 @@ class cpu_set {
    * @throws std::logic_error if the set is empty.
    */
   [[nodiscard]] int back() const;
+
+  /**
+   * @brief Return the IDs in the set in increasing order.
+   */
+  [[nodiscard]] std::vector<int> ids() const;
+
+  /**
+   * @brief Return the IDs in the set as a comma-separated list, such as "0,2,3".
+   */
+  [[nodiscard]] std::string to_list() const;
 
   /**
    * @brief Return the raw bits of the set.
@@ -651,6 +641,32 @@ using type = std::variant<partitioning_schema_kind::automatic,
 };  // namespace partitioning_schema_kind
 
 /**
+ * @brief Indicate the algorithm used for compression.
+ */
+enum class compression_format : int8_t {
+  none,        ///< Uncompressed
+  ans,         ///< ANS compression
+  lz4,         ///< LZ4 compression
+  snappy,      ///< snappy compression
+  gdeflate,    ///< GDeflate compression
+  deflate,     ///< Deflate compression
+  cascaded,    ///< Cascaded compression
+  zstd,        ///< ZSTD compression
+  gzip,        ///< GZIP compression
+  bitcomp,     ///< Bitcomp compression
+  bitpacking,  ///< Bitpacking-only Cascaded compression
+};
+
+/**
+ * @brief Indicate which backend is used for nvCOMP decompress.
+ */
+enum class decompression_backend : int8_t {
+  auto_,  ///< Let nvCOMP pick the backend (mapped to NVCOMP_DECOMPRESS_BACKEND_DEFAULT)
+  sm,     ///< SM-based decompress backend
+  de,     ///< DE decompress engine backend
+};
+
+/**
  * @brief Base compression statistics.
  *
  * This structure tracks compression metrics for a single contiguous buffer of data.
@@ -660,14 +676,8 @@ using type = std::variant<partitioning_schema_kind::automatic,
  */
 struct fixed_width_compression_statistics {
   size_t num_compressed_row_groups = 0;  /// Number of compressed row groups.
-  int64_t compressed_size = 0;  /// Compressed size in bytes, using mixed format if both primary and
-                                /// secondary compression are applied.
-  int64_t uncompressed_size                = 0;  /// Uncompressed size in bytes.
-  int64_t primary_compressed_size          = 0;  /// Compressed size using only primary format.
-  int64_t secondary_compressed_size        = 0;  /// Compressed size using only secondary format.
-  size_t num_primary_compressed_row_groups = 0;  /// Number of row groups using primary compression.
-  size_t num_secondary_compressed_row_groups =
-    0;  /// Number of row groups using secondary compression.
+  int64_t compressed_size          = 0;  /// Stored size in bytes, whatever the formats.
+  int64_t uncompressed_size        = 0;  /// Uncompressed size in bytes.
 
   fixed_width_compression_statistics& operator+=(const fixed_width_compression_statistics& other);
 };
@@ -705,6 +715,45 @@ struct column_statistics {
   column_compression_statistics compression_stats;  /// Compression statistics of the column.
 };
 
+/// A buffer of a column that is compressed as one unit.
+enum class column_part : int8_t {
+  value,      ///< The values of a fixed-width column
+  chars,      ///< The characters of a string column
+  offsets,    ///< The offsets of a string column
+  null_mask,  ///< The null mask of a column
+};
+
+/// The number of values of `column_part`.
+inline constexpr std::size_t num_column_parts =
+  static_cast<std::size_t>(column_part::null_mask) + 1;
+
+/// One format a compression unit was compressed with. The uncompressed size is the unit's.
+struct compression_candidate_statistics {
+  compression_format format = compression_format::none;  ///< The format compressed with.
+  /// The backend whose pass compressed it, `auto_` outside automatic selection.
+  decompression_backend backend = decompression_backend::auto_;
+  int64_t compressed_size       = 0;  ///< Bytes it compressed the unit to.
+};
+
+/**
+ * @brief What was stored for one compression unit: one part of one column in one row group.
+ *
+ * @details A unit whose format a plan gave has no candidates, and neither has a unit of a table
+ * restored from a snapshot.
+ */
+struct compression_unit_statistics {
+  size_t column_id           = 0;                   ///< Position of the column in its table.
+  column_part part           = column_part::value;  ///< The buffer of the column.
+  size_t row_group           = 0;  ///< Position of the row group among those its write produced.
+  cudf::type_id element_type = cudf::type_id::EMPTY;      ///< Type of the elements of the buffer.
+  compression_format format  = compression_format::none;  ///< `none` when stored uncompressed.
+  std::optional<decompression_backend> backend;           ///< Empty when stored uncompressed.
+  int64_t uncompressed_size = 0;                          ///< Bytes of the buffer.
+  int64_t compressed_size   = 0;  ///< Bytes stored, equal to `uncompressed_size` if uncompressed.
+  /// Every format the unit was compressed with, including the stored one.
+  std::vector<compression_candidate_statistics> candidates;
+};
+
 /**
  * @brief Statistics of a table.
  */
@@ -713,7 +762,8 @@ struct table_statistics {
   size_t num_row_groups = 0;  /// Number of row groups in the table.
   size_t num_columns    = 0;  /// Number of columns in the table.
 
-  std::vector<column_statistics> column_stats = {};  /// Column statistics per column ID.
+  std::vector<column_statistics> column_stats         = {};  /// Column statistics per column ID.
+  std::vector<compression_unit_statistics> unit_stats = {};  /// One entry per compression unit.
 
   table_statistics() = default;
 
@@ -742,7 +792,7 @@ struct table_statistics {
    * @brief Append a table statistics to the current one.
    *
    * Accumulate the number of rows, number of row groups, compressed and uncompressed sizes in
-   * bytes, and number of compressed row groups.
+   * bytes, and number of compressed row groups, and add the compression units.
    *
    * @param new_stats table statistics to append
    */
@@ -806,32 +856,6 @@ using type = std::variant<unbounded, bounded>;
 }  // namespace window_frame_bound
 
 /**
- * @brief Indicate the algorithm used for compression.
- */
-enum class compression_format : int8_t {
-  none,        ///< Uncompressed
-  ans,         ///< ANS compression
-  lz4,         ///< LZ4 compression
-  snappy,      ///< snappy compression
-  gdeflate,    ///< GDeflate compression
-  deflate,     ///< Deflate compression
-  cascaded,    ///< Cascaded compression
-  zstd,        ///< ZSTD compression
-  gzip,        ///< GZIP compression
-  bitcomp,     ///< Bitcomp compression
-  bitpacking,  ///< Bitpacking-only Cascaded compression
-};
-
-/**
- * @brief Indicate which backend is used for nvCOMP decompress.
- */
-enum class decompression_backend : int8_t {
-  auto_,  ///< Let nvCOMP pick the backend (mapped to NVCOMP_DECOMPRESS_BACKEND_DEFAULT)
-  sm,     ///< SM-based decompress backend
-  de,     ///< DE decompress engine backend
-};
-
-/**
  * @brief Indicate how DECIMAL values are represented.
  */
 enum class decimal_type : int8_t {
@@ -851,15 +875,6 @@ enum class execution_backend_type : int8_t {
 };
 
 /**
- * @brief Select the storage reader family during physical-to-QEP lowering.
- */
-enum class source_reader_type : int8_t {
-  oneshot,   ///< Materialize each assigned source range in one output.
-  chunked,   ///< Materialize the assigned source range incrementally.
-  deferred,  ///< Emit source references and resolve them into deferred columns.
-};
-
-/**
  * @brief Uniform to_string / from_string interface for optimization-parameter enum types.
  *
  * Any enum field in @c optimization_parameters with a corresponding overload pair is
@@ -870,7 +885,7 @@ std::string to_string(compression_format e) noexcept;
 std::string to_string(decompression_backend e) noexcept;
 std::string to_string(decimal_type e) noexcept;
 std::string to_string(execution_backend_type e) noexcept;
-[[nodiscard]] std::string to_string(source_reader_type e) noexcept;
+std::string to_string(column_part e) noexcept;
 
 template <typename T>
 T from_string(std::string_view s);
@@ -891,6 +906,6 @@ template <>
 execution_backend_type from_string<execution_backend_type>(std::string_view s);
 
 template <>
-[[nodiscard]] source_reader_type from_string<source_reader_type>(std::string_view s);
+column_part from_string<column_part>(std::string_view s);
 
 }  // namespace gqe

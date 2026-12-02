@@ -44,6 +44,7 @@
 #include <cstdint>
 #include <format>
 #include <new>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -726,19 +727,14 @@ class shared_segment_manager {
    */
   [[nodiscard]] size_type get_free_memory() const noexcept;
 
-#ifdef GQE_ENABLE_FAULT_INJECTION
   /**
    * @brief Return the allocator lock of arena @p index.
    *
    * Only for tests that poison the lock deliberately, by holding it in a process that dies.
    *
-   * Declared only in a build with the CMake option `GQE_ENABLE_FAULT_INJECTION`, which is off by
-   * default, so that a regular build does not hand out the allocator's lock.
-   *
    * @pre @p index is less than the number of arenas. Checked by an assertion.
    */
   [[nodiscard]] boost::interprocess::interprocess_mutex& arena_lock_for_testing(std::size_t index);
-#endif
 
   /**
    * @brief Return the segment's poisoned flag, which is nonzero once its contents are known to be
@@ -1174,17 +1170,20 @@ class shared_segment {
    * @param[in] bytes Requested total size. The policy lays its arenas out within it.
    * @param[in] policy Arrangement to build. Recorded in the mapping's header, so a process that
    * later attaches reads the arrangement from there.
+   * @param[in] nodes NUMA nodes to place the segment on. Required by a policy that takes a node set
+   * and must be absent for every other policy.
    * @param[in] perm Permissions for the shared memory object, applied regardless of the umask.
    * @throw std::runtime_error if the object cannot be created, placed, or populated.
    * @throw std::system_error carrying the operating system error when a system call fails, which
    * is `std::errc::file_exists` if the object already exists.
-   * @throw std::invalid_argument if @p policy names no policy.
+   * @throw std::invalid_argument if @p policy names no policy, or if @p nodes does not suit it.
    * @throw std::logic_error if the policy's layout is malformed.
    */
   shared_segment(create_only_t,
                  std::string const& name,
                  size_type bytes,
                  segment_layout_policy_type policy,
+                 std::optional<cpu_set> const& nodes          = std::nullopt,
                  boost::interprocess::permissions const& perm = boost::interprocess::permissions());
 
   /**

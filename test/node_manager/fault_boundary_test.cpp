@@ -47,35 +47,8 @@ using gqe::node_manager::rank_outcome;
 /** @brief Reset the poisoned flag around each test. */
 class FaultBoundaryTest : public ::testing::Test {
  protected:
-  void SetUp() override
-  {
-#ifdef GQE_ENABLE_FAULT_INJECTION
-    gqe::detail::reset_shared_memory_poisoned_for_testing();
-#endif
-  }
-  void TearDown() override
-  {
-#ifdef GQE_ENABLE_FAULT_INJECTION
-    gqe::detail::reset_shared_memory_poisoned_for_testing();
-#endif
-  }
-};
-
-/**
- * @brief A fixture for the tests that poison the segment.
- *
- * Poisoning is sticky for the process, and only a build with the CMake option
- * `GQE_ENABLE_FAULT_INJECTION` can clear it between tests, so without the option these tests skip.
- */
-class FaultBoundaryPoisoningTest : public FaultBoundaryTest {
- protected:
-  void SetUp() override
-  {
-#ifndef GQE_ENABLE_FAULT_INJECTION
-    GTEST_SKIP() << "Needs a build configured with -DGQE_ENABLE_FAULT_INJECTION=ON";
-#endif
-    FaultBoundaryTest::SetUp();
-  }
+  void SetUp() override { gqe::detail::reset_shared_memory_poisoned_for_testing(); }
+  void TearDown() override { gqe::detail::reset_shared_memory_poisoned_for_testing(); }
 };
 
 // ----- respond_to_operation -----
@@ -103,7 +76,7 @@ TEST_F(FaultBoundaryTest, RespondToOperationReportsError)
   EXPECT_FALSE(response.node_fatal());
 }
 
-TEST_F(FaultBoundaryPoisoningTest, RespondToOperationSkipsOperationOnPoisonedSegment)
+TEST_F(FaultBoundaryTest, RespondToOperationSkipsOperationOnPoisonedSegment)
 {
   gqe::mark_shared_memory_poisoned("earlier operation");
   bool ran = false;
@@ -115,7 +88,7 @@ TEST_F(FaultBoundaryPoisoningTest, RespondToOperationSkipsOperationOnPoisonedSeg
   EXPECT_NE(response.error_message().find("earlier operation"), std::string::npos);
 }
 
-TEST_F(FaultBoundaryPoisoningTest, RespondToOperationDiscardsResultsOfPoisonedSuccess)
+TEST_F(FaultBoundaryTest, RespondToOperationDiscardsResultsOfPoisonedSuccess)
 {
   gqe::proto::ExecutePlanResponse response;
   gqe::node_manager::respond_to_operation(response, 0, "test", [&] {
@@ -127,7 +100,7 @@ TEST_F(FaultBoundaryPoisoningTest, RespondToOperationDiscardsResultsOfPoisonedSu
   EXPECT_TRUE(response.arrow_ipc_result().empty());
 }
 
-TEST_F(FaultBoundaryPoisoningTest, RespondToOperationRecordsLockException)
+TEST_F(FaultBoundaryTest, RespondToOperationRecordsLockException)
 {
   gqe::proto::RefreshStatsResponse response;
   gqe::node_manager::respond_to_operation(response, 0, "test", [] {
@@ -260,61 +233,17 @@ TEST_F(FaultBoundaryTest, TeardownKeepsFirstCause)
   EXPECT_FALSE(teardown.has_begun());
   EXPECT_FALSE(teardown.error().has_value());
 
-  teardown.begin(gqe::node_manager::teardown_reason::shared_memory_unrecoverable, "first");
-  teardown.begin(gqe::node_manager::teardown_reason::shared_memory_unrecoverable, "second");
+  std::ignore       = teardown.begin("first");
+  auto const second = teardown.begin("second");
   EXPECT_TRUE(teardown.has_begun());
   EXPECT_EQ(teardown.cause(), "first");
-  EXPECT_NE(std::string(teardown.error()->what()).find("first"), std::string::npos);
+  EXPECT_NE(std::string(second.what()).find("first"), std::string::npos);
   EXPECT_NE(std::string(teardown.error()->what())
               .find("shutting down because the shared memory is unrecoverable"),
             std::string::npos);
-  EXPECT_THROW(teardown.throw_error(), gqe::shared_memory_unrecoverable_error);
-  EXPECT_EQ(teardown.exit_status(), gqe::node_manager::exit_code::shared_memory_unrecoverable);
 }
 
-TEST_F(FaultBoundaryTest, TeardownForTaskManagersReportsItsOwnErrorAndExitStatus)
-{
-  using gqe::node_manager::teardown_reason;
-  gqe::node_manager::teardown_state teardown;
-
-  EXPECT_THROW(teardown.begin_and_throw(teardown_reason::task_managers_unavailable, "no bootstrap"),
-               gqe::node_manager::task_managers_unavailable_error);
-  EXPECT_EQ(teardown.reason(), teardown_reason::task_managers_unavailable);
-  EXPECT_EQ(teardown.exit_status(), gqe::node_manager::exit_code::task_managers_unavailable);
-  EXPECT_NE(std::string(teardown.error()->what())
-              .find("shutting down because the task managers could not be restarted"),
-            std::string::npos);
-  EXPECT_NE(std::string(teardown.error()->what()).find("no bootstrap"), std::string::npos);
-
-  // Later operations get the same error, not a shared-memory one.
-  EXPECT_THROW(teardown.throw_if_begun(), gqe::node_manager::task_managers_unavailable_error);
-  EXPECT_THROW(teardown.guard([] { return 7; }),
-               gqe::node_manager::task_managers_unavailable_error);
-}
-
-TEST_F(FaultBoundaryPoisoningTest, FirstTeardownReasonWinsAcrossReasons)
-{
-  using gqe::node_manager::teardown_reason;
-  gqe::node_manager::teardown_state teardown;
-
-  teardown.begin(teardown_reason::task_managers_unavailable, "first");
-  // Poisoning observed afterwards does not change the reason, the exit status or the error type.
-  gqe::mark_shared_memory_poisoned("in test");
-  EXPECT_THROW(teardown.throw_if_poisoned("node manager"),
-               gqe::node_manager::task_managers_unavailable_error);
-  EXPECT_EQ(teardown.reason(), teardown_reason::task_managers_unavailable);
-  EXPECT_EQ(teardown.cause(), "first");
-  EXPECT_EQ(teardown.exit_status(), gqe::node_manager::exit_code::task_managers_unavailable);
-}
-
-TEST_F(FaultBoundaryTest, ThrowErrorBeforeTeardownIsALogicError)
-{
-  gqe::node_manager::teardown_state teardown;
-  EXPECT_THROW(teardown.throw_error(), std::logic_error);
-  EXPECT_FALSE(teardown.reason().has_value());
-}
-
-TEST_F(FaultBoundaryPoisoningTest, ThrowIfBegunBeginsTeardownOnPoisonedSegment)
+TEST_F(FaultBoundaryTest, ThrowIfBegunBeginsTeardownOnPoisonedSegment)
 {
   gqe::node_manager::teardown_state teardown;
   EXPECT_NO_THROW(teardown.throw_if_begun());
@@ -333,7 +262,7 @@ TEST_F(FaultBoundaryTest, GuardPassesThroughResultAndError)
   EXPECT_FALSE(teardown.has_begun());
 }
 
-TEST_F(FaultBoundaryPoisoningTest, GuardFailsOperationThatPoisonedTheSegment)
+TEST_F(FaultBoundaryTest, GuardFailsOperationThatPoisonedTheSegment)
 {
   gqe::node_manager::teardown_state teardown;
   EXPECT_THROW(teardown.guard([] {
@@ -345,7 +274,7 @@ TEST_F(FaultBoundaryPoisoningTest, GuardFailsOperationThatPoisonedTheSegment)
   EXPECT_THROW(teardown.guard([] { return 7; }), gqe::shared_memory_unrecoverable_error);
 }
 
-TEST_F(FaultBoundaryPoisoningTest, GuardBeginsTeardownOnLockException)
+TEST_F(FaultBoundaryTest, GuardBeginsTeardownOnLockException)
 {
   gqe::node_manager::teardown_state teardown;
   EXPECT_THROW(teardown.guard([]() -> int {
@@ -365,7 +294,7 @@ TEST_F(FaultBoundaryTest, WaitReturnsWhenTeardownBegins)
     return std::chrono::steady_clock::now() - start;
   });
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
-  teardown.begin(gqe::node_manager::teardown_reason::shared_memory_unrecoverable, "in test");
+  std::ignore = teardown.begin("in test");
   EXPECT_LT(waiter.get(), std::chrono::seconds(30));
 }
 
@@ -400,36 +329,13 @@ TEST_F(FaultBoundaryTest, GateRejectsCallsOnceTeardownBegins)
 
   EXPECT_TRUE(gate.StartCall(info, context, &middleware).ok());
 
-  teardown.begin(gqe::node_manager::teardown_reason::shared_memory_unrecoverable, "in test");
+  std::ignore       = teardown.begin("in test");
   auto const status = gate.StartCall(info, context, &middleware);
   EXPECT_FALSE(status.ok());
   EXPECT_NE(status.message().find("in test"), std::string::npos);
 }
 
-TEST_F(FaultBoundaryTest, GateReportsMissingTaskManagersAsPlainError)
-{
-  gqe::node_manager::teardown_state teardown;
-  gqe::node_manager::teardown_gate gate(teardown);
-  arrow::flight::CallInfo const info{arrow::flight::FlightMethod::DoAction};
-  unused_call_context const context;
-  std::shared_ptr<arrow::flight::ServerMiddleware> middleware;
-
-  teardown.begin(gqe::node_manager::teardown_reason::task_managers_unavailable, "in test");
-  auto const status = gate.StartCall(info, context, &middleware);
-  ASSERT_FALSE(status.ok());
-  // The node exits and does not come back by itself, so the status is not `Unavailable`, which
-  // would invite the client to retry against it. The same holds for a shared-memory teardown.
-  EXPECT_EQ(arrow::flight::FlightStatusDetail::UnwrapStatus(status), nullptr);
-
-  gqe::node_manager::teardown_state memory_teardown;
-  gqe::node_manager::teardown_gate memory_gate(memory_teardown);
-  memory_teardown.begin(gqe::node_manager::teardown_reason::shared_memory_unrecoverable, "in test");
-  auto const memory_status = memory_gate.StartCall(info, context, &middleware);
-  ASSERT_FALSE(memory_status.ok());
-  EXPECT_EQ(arrow::flight::FlightStatusDetail::UnwrapStatus(memory_status), nullptr);
-}
-
-TEST_F(FaultBoundaryPoisoningTest, GateBeginsTeardownOnPoisonedSegment)
+TEST_F(FaultBoundaryTest, GateBeginsTeardownOnPoisonedSegment)
 {
   gqe::node_manager::teardown_state teardown;
   gqe::node_manager::teardown_gate gate(teardown);

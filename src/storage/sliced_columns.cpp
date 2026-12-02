@@ -18,7 +18,9 @@
 /* IMPORTANT NOTE: Any changes to the in-class members  will break serialization and
    deserialization. Both need to be updated.*/
 
+#include <gqe/device_properties.hpp>
 #include <gqe/executor/aggregate.hpp>
+#include <gqe/optimizer/compression_cost_model.hpp>
 #include <gqe/rpc/serialization/data_type.hpp>
 #include <gqe/storage/compression.hpp>
 #include <gqe/storage/in_memory.hpp>
@@ -27,20 +29,26 @@
 #include <gqe/utility/logger.hpp>
 #include <gqe/utility/serialization.hpp>
 
+#include <cudf/null_mask.hpp>
+#include <cudf/strings/strings_column_view.hpp>
 #include <rmm/mr/per_device_resource.hpp>
 
 #include <google/protobuf/repeated_field.h>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <fstream>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -49,25 +57,6 @@ namespace gqe {
 namespace storage {
 
 namespace {
-
-/**
- * @brief Split a buffer's compressed byte count into the primary and secondary reporting buckets.
- *
- * Only the totals surfaced by `get_compression_stats` depend on this attribution. Decoding uses
- * `buffer.compression_format` directly, so a buffer whose codec no longer matches @p config is
- * still decoded correctly and merely lands in the primary bucket.
- *
- * @tparam BufferStorage The enclosing storage's nested `buffer_storage`, deduced.
- */
-template <class BufferStorage>
-void attribute_compressed_size(BufferStorage& buffer, gqe::compression::configuration const& config)
-{
-  bool const compressed = buffer.compression_format != gqe::compression_format::none;
-  bool const secondary =
-    compressed && buffer.compression_format == config.secondary_compression_format;
-  buffer.primary_compressed_size   = (compressed && !secondary) ? buffer.compressed_size : 0;
-  buffer.secondary_compressed_size = secondary ? buffer.compressed_size : 0;
-}
 
 /// Uncompressed byte size of a fixed-width data column.
 [[nodiscard]] size_t uncompressed_data_bytes(cudf::data_type dtype, int64_t num_rows)
@@ -87,33 +76,373 @@ void attribute_compressed_size(BufferStorage& buffer, gqe::compression::configur
   return ((npart - 1) * full_words + tail_words) * 4;
 }
 
-/// Split @p contiguous into partitions of the given byte sizes and compress them with @p config.
-/// Returns the compressed partition buffers and reports the selected format via @p out_format.
+/// The result of compressing one unit. Its buffers are scratch until the winner is stored.
+struct compression_pass {
+  gqe::compression_format compression_format{gqe::compression_format::none};
+  gqe::decompression_backend decompression_backend{gqe::decompression_backend::auto_};
+  size_t compressed_size{0};
+  size_t uncompressed_size{0};
+  std::vector<compression_candidate_statistics> candidates;
+  std::vector<cudf::size_type> compressed_sizes;
+  std::vector<rmm::device_buffer> buffers;
+
+  [[nodiscard]] gqe::optimizer::compressed_representation representation() const
+  {
+    return {compression_format, uncompressed_size, compressed_size};
+  }
+};
+
+/// The compression statistics of one stored buffer, which is one row group.
+template <class BufferStorage>
+fixed_width_compression_statistics buffer_compression_stats(BufferStorage const& buffer)
+{
+  bool const is_compressed = buffer.compression_format != gqe::compression_format::none;
+  return {.num_compressed_row_groups = is_compressed ? size_t{1} : size_t{0},
+          .compressed_size           = static_cast<int64_t>(buffer.compressed_size),
+          .uncompressed_size         = static_cast<int64_t>(buffer.uncompressed_size)};
+}
+
+// Append the unit @p buffer stores to @p units, unless the part is absent, as the null mask of a
+// column without nulls is.
+template <class BufferStorage>
+void append_unit_stats(std::vector<compression_unit_statistics>& units,
+                       BufferStorage const& buffer,
+                       gqe::column_part part,
+                       gqe::compression::configuration const& config)
+{
+  if (buffer.uncompressed_size == 0) { return; }
+  bool const is_compressed = buffer.compression_format != gqe::compression_format::none;
+  auto const backend       = is_compressed
+                               ? std::optional{gqe::compression::effective_decompression_backend(
+                             config, buffer.decompression_backend, buffer.compression_format)}
+                               : std::nullopt;
+  units.push_back({.part              = part,
+                   .element_type      = buffer.element_type.id(),
+                   .format            = buffer.compression_format,
+                   .backend           = backend,
+                   .uncompressed_size = static_cast<int64_t>(buffer.uncompressed_size),
+                   .compressed_size   = static_cast<int64_t>(buffer.compressed_size)});
+}
+
+/// Stage a device copy of a unit's uncompressed partitions in @p mr. `compress_batch` consumes its
+/// input, so every pass stages its own copy.
+std::vector<rmm::device_buffer> stage_partitions(std::vector<const void*> const& input_ptrs,
+                                                 std::vector<size_t> const& input_sizes,
+                                                 cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref mr)
+{
+  std::vector<rmm::device_buffer> staged;
+  std::vector<void*> device_ptrs;
+  staged.reserve(input_sizes.size());
+  device_ptrs.reserve(input_sizes.size());
+  for (size_t size : input_sizes) {
+    staged.emplace_back(size, stream, mr);
+    device_ptrs.push_back(staged.back().data());
+  }
+  gqe::utility::do_batched_memcpy(device_ptrs.data(),
+                                  const_cast<void**>(input_ptrs.data()),
+                                  const_cast<size_t*>(input_sizes.data()),
+                                  input_sizes.size(),
+                                  stream.get());
+  return staged;
+}
+
+/** @brief The null mask of a column view, starting at the view's first row. */
+struct row_aligned_null_mask {
+  /** @brief The copy of a sliced view's null mask. It is empty when the view is not sliced. */
+  rmm::device_buffer copy;
+
+  /** @brief The null mask, either the view's own or @ref copy. */
+  cudf::bitmask_type const* data;
+};
+
+/**
+ * @brief The null mask of @p column, starting at its first row.
+ *
+ * @details A sliced view's mask starts at bit `offset()`, which is not a partition boundary. Only
+ * then is it copied, into @p compute_mr.
+ */
+row_aligned_null_mask make_row_aligned_null_mask(cudf::column_view column,
+                                                 cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref compute_mr)
+{
+  if (column.offset() == 0) { return {.copy = {}, .data = column.null_mask()}; }
+  auto copy        = cudf::copy_bitmask(column, stream, compute_mr);
+  auto const* data = static_cast<cudf::bitmask_type const*>(copy.data());
+  return {.copy = std::move(copy), .data = data};
+}
+
+/** @brief The scratch memory of one `compress_batch` pass. */
+struct pass_resources {
+  /** @brief Memory resource for the pass's staged input and its outputs. */
+  rmm::device_async_resource_ref mr;
+
+  /** @brief Memory kind of @ref mr, which tells `compress_batch` how to access the buffers. */
+  gqe::memory_kind::type kind;
+};
+
+/**
+ * @brief Select the scratch memory of a `compress_batch` pass under @p config.
+ *
+ * - A pass the CPU compressor runs uses @p host_compute_mr, because the compressor needs host
+ *   pointers.
+ * - Any other pass uses @p compute_mr.
+ *
+ * @return The scratch memory resource and its memory kind.
+ */
+pass_resources compression_pass_resources(gqe::compression::configuration const& config,
+                                          bool try_secondary_compression,
+                                          rmm::device_async_resource_ref compute_mr,
+                                          rmm::device_async_resource_ref host_compute_mr)
+{
+  if (gqe::compression::stages_in_host_memory(config, try_secondary_compression)) {
+    return {.mr = host_compute_mr, .kind = gqe::memory_kind::pinned{}};
+  }
+  return {.mr = compute_mr, .kind = gqe::memory_kind::device{rmm::get_current_cuda_device()}};
+}
+
+/// Record @p pass in @p out and copy its buffers into storage allocated from @p storage_mr.
+template <class BufferStorage>
+void store_compression_pass(BufferStorage& out,
+                            compression_pass const& pass,
+                            cuda::stream_ref stream,
+                            rmm::device_async_resource_ref storage_mr)
+{
+  out.compression_format    = pass.compression_format;
+  out.decompression_backend = pass.decompression_backend;
+  out.compressed_size       = pass.compressed_size;
+  out.uncompressed_size     = pass.uncompressed_size;
+  out.buffers.reserve(pass.buffers.size());
+  for (auto const& buffer : pass.buffers) {
+    out.buffers.emplace_back(buffer, stream, storage_mr);
+  }
+}
+
+/**
+ * @brief Compress one unit, choosing its format with the optimizer when automatic selection is on.
+ *
+ * @details A pass works in @p compute_mr or @p host_compute_mr, never in the table's memory.
+ *
+ * @param input_ptrs The unit's uncompressed partitions.
+ * @param input_sizes The byte sizes of @p input_ptrs.
+ * @param planned The format a replayed plan gives the unit, which is then stored whatever it saves.
+ * @throws std::invalid_argument if the plan gives the engine a unit of an SM-only load, or a format
+ * it does not decode.
+ */
+compression_pass compress_unit(gqe::compression::configuration const& config,
+                               nvcompType_t data_type,
+                               std::vector<const void*> const& input_ptrs,
+                               std::vector<size_t> const& input_sizes,
+                               bool try_secondary_compression,
+                               std::optional<gqe::optimizer::planned_format> planned,
+                               cuda::stream_ref stream,
+                               rmm::device_async_resource_ref compute_mr,
+                               rmm::device_async_resource_ref host_compute_mr)
+{
+  auto stage = [&](rmm::device_async_resource_ref mr) {
+    return stage_partitions(input_ptrs, input_sizes, stream, mr);
+  };
+
+  auto run = [&](gqe::compression::configuration const& pass_config) {
+    // compress_batch reads the memory kind to know where the pass's buffers live.
+    auto const [pass_mr, pass_kind] = compression_pass_resources(
+      pass_config, try_secondary_compression, compute_mr, host_compute_mr);
+    compression_pass pass;
+    pass.buffers = gqe::compression::compress_batch(pass_config,
+                                                    data_type,
+                                                    stage(pass_mr),
+                                                    pass.compression_format,
+                                                    pass.compressed_size,
+                                                    pass.uncompressed_size,
+                                                    pass.candidates,
+                                                    pass.compressed_sizes,
+                                                    pass_kind,
+                                                    try_secondary_compression,
+                                                    stream,
+                                                    pass_mr);
+    return pass;
+  };
+
+  auto uncompressed = [&] {
+    compression_pass pass;
+    pass.buffers = stage(compute_mr);
+    for (auto const& buffer : pass.buffers) {
+      pass.compressed_sizes.push_back(static_cast<cudf::size_type>(buffer.size()));
+      pass.uncompressed_size += buffer.size();
+    }
+    pass.compressed_size = pass.uncompressed_size;
+    return pass;
+  };
+
+  // Records the backend a pass was chosen for, on the pass and on each of its candidates.
+  auto const finish = [&](compression_pass pass, gqe::decompression_backend backend) {
+    if (pass.compression_format != gqe::compression_format::none) {
+      pass.decompression_backend = backend;
+    }
+    for (auto& candidate : pass.candidates) {
+      candidate.backend = backend;
+    }
+    return pass;
+  };
+
+  if (!config.auto_selection) {
+    if (planned) { throw std::logic_error("A compression plan needs automatic selection"); }
+    return finish(run(config), gqe::decompression_backend::auto_);
+  }
+  auto const& cost = *config.auto_selection;
+
+  // The plan decides: its format is stored on its backend without weighing it against the
+  // uncompressed copy, as the planner traded time for memory. Only the planned format was tried,
+  // so there are no candidates.
+  if (planned) {
+    if (planned->format == gqe::compression_format::none) { return uncompressed(); }
+    // A DE-only load rejects an SM unit, as an SM-only load rejects a DE unit.
+    if (planned->backend == gqe::decompression_backend::sm &&
+        config.decompress_backend == gqe::decompression_backend::de) {
+      throw std::invalid_argument("The compression plan gives the SMs a unit of a DE-only load");
+    }
+    if (planned->backend == gqe::decompression_backend::de) {
+      // The engine of a GB200 decodes LZ4 in an SM-only load too, so that load is checked first.
+      if (config.decompress_backend == gqe::decompression_backend::sm) {
+        throw std::invalid_argument(
+          "The compression plan gives the engine a unit of an SM-only load");
+      }
+      if (!gqe::decompression_engine_decodes(rmm::get_current_cuda_device(), planned->format)) {
+        throw std::invalid_argument(
+          std::format("The compression plan gives the engine {}, which it does not decode here",
+                      gqe::to_string(planned->format)));
+      }
+    }
+    auto planned_config                         = config;
+    planned_config.auto_selection               = std::nullopt;
+    planned_config.primary_compression_format   = planned->format;
+    planned_config.secondary_compression_format = gqe::compression_format::none;
+    planned_config.compression_ratio_threshold  = 0.0;
+    auto pass                                   = finish(run(planned_config), planned->backend);
+    pass.candidates.clear();
+    return pass;
+  }
+
+  auto sm_config          = config;
+  sm_config.sm_candidates = gqe::optimizer::sm_candidates(*cost.profile, data_type);
+  std::optional<compression_pass> sm_pass;
+  if (sm_config.sm_candidates.any()) {
+    sm_pass = finish(run(sm_config), gqe::decompression_backend::sm);
+  }
+
+  auto de_config          = config;
+  de_config.de_candidates = gqe::optimizer::de_candidates(
+    *cost.profile, data_type, rmm::get_current_cuda_device(), config.decompress_backend);
+  std::optional<compression_pass> de_pass;
+  if (de_config.de_candidates.any()) {
+    de_pass = finish(run(de_config), gqe::decompression_backend::de);
+  }
+
+  // Both passes' candidates are recorded, whichever representation is stored.
+  std::vector<compression_candidate_statistics> candidates;
+  for (auto const* pass : {&sm_pass, &de_pass}) {
+    if (*pass) {
+      candidates.insert(candidates.end(), (*pass)->candidates.begin(), (*pass)->candidates.end());
+    }
+  }
+  auto const side = [](std::optional<compression_pass> const& pass) {
+    return pass ? pass->representation()
+                : gqe::optimizer::compressed_representation{gqe::compression_format::none, 0, 0};
+  };
+  auto stored = [&]() -> compression_pass {
+    switch (gqe::optimizer::select_format(cost, data_type, side(de_pass), side(sm_pass)).stored) {
+      case gqe::optimizer::stored_representation::sm: return std::move(*sm_pass);
+      case gqe::optimizer::stored_representation::de: return std::move(*de_pass);
+      case gqe::optimizer::stored_representation::uncompressed: break;
+    }
+    // A pass that kept no format still holds the unit uncompressed; one that kept a format
+    // consumed its staged input, so the unit is staged again.
+    if (sm_pass && sm_pass->compression_format == gqe::compression_format::none) {
+      return std::move(*sm_pass);
+    }
+    if (de_pass && de_pass->compression_format == gqe::compression_format::none) {
+      return std::move(*de_pass);
+    }
+    return uncompressed();
+  }();
+  stored.candidates = std::move(candidates);
+  return stored;
+}
+
+/// Compress the partitions @p input_ptrs into @p out, the stored buffer of the unit @p part, with
+/// the format @p units plans and into the candidates of @p units, if any.
+template <class BufferStorage>
+void compress_into(BufferStorage& out,
+                   gqe::column_part part,
+                   gqe::compression::configuration const& config,
+                   std::vector<const void*> const& input_ptrs,
+                   std::vector<size_t> const& input_sizes,
+                   cuda::stream_ref stream,
+                   rmm::device_async_resource_ref storage_mr,
+                   rmm::device_async_resource_ref compute_mr,
+                   rmm::device_async_resource_ref host_compute_mr,
+                   gqe::compression::column_units* units)
+{
+  auto const data_type = gqe::compression::get_optimal_nvcomp_data_type(out.element_type.id());
+  auto const uncompressed_size =
+    static_cast<int64_t>(std::accumulate(input_sizes.begin(), input_sizes.end(), size_t{0}));
+  auto const planned = units != nullptr && units->plan != nullptr
+                         ? std::optional{units->plan->at(
+                             units->column_position, part, units->row_group, uncompressed_size)}
+                         : std::nullopt;
+  auto pass          = compress_unit(config,
+                            data_type,
+                            input_ptrs,
+                            input_sizes,
+                            part != gqe::column_part::null_mask /*try_secondary_compression*/,
+                            planned,
+                            stream,
+                            compute_mr,
+                            host_compute_mr);
+  store_compression_pass(out, pass, stream, storage_mr);
+  if (units != nullptr) {
+    units->candidates.at(static_cast<size_t>(part)) = std::move(pass.candidates);
+  }
+}
+
+/**
+ * @brief Split @p contiguous into partitions of the given byte sizes and compress them with
+ * @p config.
+ *
+ * @details The pass works in @p compute_mr or @p host_compute_mr, like `compress_unit`. The caller
+ * copies the returned scratch buffers into the table's memory.
+ *
+ * @param[out] out_format The selected format.
+ * @return The compressed partition buffers.
+ */
 [[nodiscard]] std::vector<rmm::device_buffer> compress_contiguous_partitions(
   gqe::compression::configuration const& config,
   cudf::data_type element_type,
   rmm::device_buffer const& contiguous,
   std::vector<size_t> const& partition_byte_sizes,
-  memory_kind::type memory_kind,
   gqe::compression_format& out_format,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr)
 {
+  auto const [pass_mr, pass_kind] = compression_pass_resources(
+    config, /*try_secondary_compression=*/false, compute_mr, host_compute_mr);
   std::vector<rmm::device_buffer> partitions;
   partitions.reserve(partition_byte_sizes.size());
   auto const* base = static_cast<std::byte const*>(contiguous.data());
   size_t offset    = 0;
   for (size_t const bytes : partition_byte_sizes) {
-    rmm::device_buffer partition(bytes, stream, mr);
+    rmm::device_buffer partition(bytes, stream, pass_mr);
     if (bytes > 0) {
-      GQE_CUDA_TRY(cudaMemcpyAsync(
-        partition.data(), base + offset, bytes, cudaMemcpyDeviceToDevice, stream.get()));
+      GQE_CUDA_TRY(
+        cudaMemcpyAsync(partition.data(), base + offset, bytes, cudaMemcpyDefault, stream.get()));
     }
     partitions.push_back(std::move(partition));
     offset += bytes;
   }
   std::vector<cudf::size_type> compressed_sizes;
-  size_t compressed_size = 0, uncompressed_size = 0, primary_size = 0, secondary_size = 0;
+  std::vector<compression_candidate_statistics> candidates;
+  size_t compressed_size = 0, uncompressed_size = 0;
   auto const data_type = gqe::compression::get_optimal_nvcomp_data_type(element_type.id());
   return gqe::compression::compress_batch(config,
                                           data_type,
@@ -121,13 +450,12 @@ void attribute_compressed_size(BufferStorage& buffer, gqe::compression::configur
                                           out_format,
                                           compressed_size,
                                           uncompressed_size,
-                                          primary_size,
-                                          secondary_size,
+                                          candidates,
                                           compressed_sizes,
-                                          memory_kind,
+                                          pass_kind,
                                           /*try_secondary=*/false,
                                           stream,
-                                          mr);
+                                          pass_mr);
 }
 
 }  // namespace
@@ -135,6 +463,11 @@ void attribute_compressed_size(BufferStorage& buffer, gqe::compression::configur
 bool compressed_sliced_buffer_view::is_compressed() const
 {
   return _compression_format != gqe::compression_format::none;
+}
+
+gqe::decompression_backend compressed_sliced_buffer_view::decompression_backend() const
+{
+  return _decompression_backend;
 }
 
 gqe::compression_format compressed_sliced_buffer_view::compression_format() const
@@ -155,22 +488,24 @@ partition_span compressed_sliced_buffer_view::get_partition(size_t partition_idx
 
 template <class Allocator>
 compressed_sliced_column_storage<Allocator>::compressed_sliced_column_storage(
-  cudf::column&& cudf_column,
+  cudf::column_view cudf_column,
   int partition_size,
-  memory_kind::type memory_kind,
   gqe::compression::configuration compression_config,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  allocator_type const& alloc)
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr,
+  allocator_type const& alloc,
+  gqe::compression::column_units* units)
   : compressed_sliced_column_storage(
       cudf_column, partition_size, std::move(compression_config), alloc)
 {
-  compress(std::move(cudf_column), memory_kind, stream, mr);
+  compress(cudf_column, stream, storage_mr, compute_mr, host_compute_mr, units);
 }
 
 template <class Allocator>
 compressed_sliced_column_storage<Allocator>::compressed_sliced_column_storage(
-  const cudf::column& cudf_column,
+  cudf::column_view cudf_column,
   int partition_size,
   gqe::compression::configuration compression_config,
   allocator_type const& alloc)
@@ -189,115 +524,99 @@ compressed_sliced_column_storage<Allocator>::compressed_sliced_column_storage(
 
 template <class Allocator>
 void compressed_sliced_column_storage<Allocator>::do_compress(
-  rmm::device_buffer const* input,
+  void const* input,
   typename compressed_sliced_column_storage<Allocator>::buffer_storage& output,
   size_t num_rows,
   size_t num_partitions,
-  bool is_null_mask,
-  memory_kind::type memory_kind,
+  gqe::column_part part,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr,
+  gqe::compression::column_units* units)
 {
   utility::nvtx_scoped_range compress_batch_range("compress_batch");
 
-  const uint8_t* bytes_buffer = reinterpret_cast<const uint8_t*>(input->data());
+  const uint8_t* bytes_buffer = static_cast<const uint8_t*>(input);
   size_t start_ix             = 0;
-  auto const data_type = gqe::compression::get_optimal_nvcomp_data_type(output.element_type.id());
 
-  std::vector<rmm::device_buffer> device_uncompressed_data_buffers;
   std::vector<const void*> input_ptrs;
   std::vector<size_t> input_sizes;
-  std::vector<void*> device_ptrs;
-  device_uncompressed_data_buffers.reserve(num_partitions);
   input_ptrs.reserve(num_partitions);
   input_sizes.reserve(num_partitions);
-  device_ptrs.reserve(num_partitions);
   for (size_t ix_partition = 0; ix_partition < num_partitions; ix_partition++) {
     size_t row_start_ix = ix_partition * _partition_size;
     size_t row_count    = std::min(num_rows - row_start_ix, _partition_size);
     size_t size         = row_count * cudf::size_of(output.element_type);
-    if (is_null_mask) { size = gqe::utility::divide_round_up(row_count, 32) * 4; }
+    if (part == gqe::column_part::null_mask) {
+      size = gqe::utility::divide_round_up(row_count, 32) * 4;
+    }
 
-    device_uncompressed_data_buffers.emplace_back(size, stream, mr);
     input_ptrs.push_back(reinterpret_cast<const void*>(bytes_buffer + start_ix));
     input_sizes.push_back(size);
-    device_ptrs.push_back(reinterpret_cast<void*>(device_uncompressed_data_buffers.back().data()));
     start_ix += size;
   }
 
-  gqe::utility::do_batched_memcpy(device_ptrs.data(),
-                                  const_cast<void**>(input_ptrs.data()),
-                                  input_sizes.data(),
-                                  num_partitions,
-                                  stream.get());
-
-  bool try_secondary_compression = is_null_mask ? false : true;
-  std::vector<cudf::size_type> compressed_sizes;
-  auto compressed_buffers =
-    gqe::compression::compress_batch(_compression_config,
-                                     data_type,
-                                     std::move(device_uncompressed_data_buffers),
-                                     output.compression_format,
-                                     output.compressed_size,
-                                     output.uncompressed_size,
-                                     output.primary_compressed_size,
-                                     output.secondary_compressed_size,
-                                     compressed_sizes,
-                                     memory_kind,
-                                     try_secondary_compression,
-                                     stream,
-                                     mr);
-  // rmm::device_buffer does not expose ownership transfer for its allocation, so persist each
-  // compressed partition with an explicit copy into gqe::storage::buffer storage.
-  output.buffers.reserve(compressed_buffers.size());
-  for (auto const& compressed_buffer : compressed_buffers) {
-    output.buffers.emplace_back(compressed_buffer, stream, mr);
-  }
+  compress_into(output,
+                part,
+                _compression_config,
+                input_ptrs,
+                input_sizes,
+                stream,
+                storage_mr,
+                compute_mr,
+                host_compute_mr,
+                units);
 
   stream.sync();
 }
 
 template <class Allocator>
-void compressed_sliced_column_storage<Allocator>::compress(cudf::column&& cudf_column,
-                                                           memory_kind::type memory_kind,
-                                                           cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+void compressed_sliced_column_storage<Allocator>::compress(
+  cudf::column_view cudf_column,
+  cuda::stream_ref stream,
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr,
+  gqe::compression::column_units* units)
 {
   const size_t num_rows        = cudf_column.size();
   const size_t num_partitions  = gqe::utility::divide_round_up(num_rows, _partition_size);
   const auto column_null_count = cudf_column.null_count();
-  // Setting up offsets for the cudf slice API
 
-  auto column_content = cudf_column.release();
-  assert(column_content.children.empty());
-
-  do_compress(column_content.data.get(),
+  // The values of a sliced view start at its offset, so they are compressed in place.
+  auto const* values =
+    static_cast<std::byte const*>(cudf_column.head()) +
+    static_cast<size_t>(cudf_column.offset()) * cudf::size_of(cudf_column.type());
+  do_compress(values,
               _data_buffer,
               num_rows,
               num_partitions,
-              false /*is_null_mask*/,
-              memory_kind,
+              gqe::column_part::value,
               stream,
-              mr);
+              storage_mr,
+              compute_mr,
+              host_compute_mr,
+              units);
 
   if (column_null_count > 0) {
-    do_compress(column_content.null_mask.get(),
+    auto const null_mask = make_row_aligned_null_mask(cudf_column, stream, compute_mr);
+    do_compress(null_mask.data,
                 _null_mask_buffer,
                 num_rows,
                 num_partitions,
-                true /*is_null_mask*/,
-                memory_kind,
+                gqe::column_part::null_mask,
                 stream,
-                mr);
-    rmm::device_buffer null_mask_buffer(
-      column_content.null_mask->data(), column_content.null_mask->size(), stream, mr);
+                storage_mr,
+                compute_mr,
+                host_compute_mr,
+                units);
     _null_counts.reserve(num_partitions);
     for (size_t ix_partition = 0; ix_partition < num_partitions; ix_partition++) {
       // Get the null count for this partition
       size_t start_ix = ix_partition * _partition_size;
       size_t stop_ix  = std::min(start_ix + _partition_size, num_rows);
-      _null_counts.push_back(cudf::null_count(
-        reinterpret_cast<const uint32_t*>(null_mask_buffer.data()), start_ix, stop_ix, stream));
+      _null_counts.push_back(cudf::null_count(null_mask.data, start_ix, stop_ix, stream));
     }
   }
 }
@@ -348,42 +667,39 @@ template <class Allocator>
 column_compression_statistics compressed_sliced_column_storage<Allocator>::get_compression_stats()
   const
 {
-  fixed_width_compression_statistics fixed_width_stats;
+  auto fixed_width_stats              = buffer_compression_stats(_data_buffer);
   fixed_width_stats.compressed_size   = get_compressed_size();
   fixed_width_stats.uncompressed_size = get_uncompressed_size();
-
-  fixed_width_stats.primary_compressed_size   = _data_buffer.primary_compressed_size;
-  fixed_width_stats.secondary_compressed_size = _data_buffer.secondary_compressed_size;
-  auto const primary_format                   = _compression_config.primary_compression_format;
-  auto const secondary_format                 = _compression_config.secondary_compression_format;
-  auto const secondary_enabled                = secondary_format != gqe::compression_format::none;
-  const bool data_is_compressed = _data_buffer.compression_format != gqe::compression_format::none;
-  fixed_width_stats.num_primary_compressed_row_groups =
-    (data_is_compressed && _data_buffer.compression_format == primary_format) ? 1 : 0;
-  fixed_width_stats.num_secondary_compressed_row_groups =
-    (data_is_compressed && secondary_enabled && _data_buffer.compression_format == secondary_format)
-      ? 1
-      : 0;
-
-  fixed_width_stats.num_compressed_row_groups = data_is_compressed ? 1 : 0;
   return column_compression_statistics(fixed_width_stats);
+}
+
+template <class Allocator>
+std::vector<compression_unit_statistics>
+compressed_sliced_column_storage<Allocator>::get_unit_stats() const
+{
+  std::vector<compression_unit_statistics> units;
+  append_unit_stats(units, _data_buffer, gqe::column_part::value, _compression_config);
+  append_unit_stats(units, _null_mask_buffer, gqe::column_part::null_mask, _compression_config);
+  return units;
 }
 
 template <bool large_string_mode, class Allocator>
 string_compressed_sliced_column_storage<large_string_mode, Allocator>::
-  string_compressed_sliced_column_storage(cudf::column&& cudf_column,
+  string_compressed_sliced_column_storage(cudf::column_view cudf_column,
                                           int partition_size,
-                                          memory_kind::type memory_kind,
                                           gqe::compression::configuration compression_config,
                                           cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr,
-                                          allocator_type const& alloc)
+                                          rmm::device_async_resource_ref storage_mr,
+                                          rmm::device_async_resource_ref compute_mr,
+                                          rmm::device_async_resource_ref host_compute_mr,
+                                          allocator_type const& alloc,
+                                          gqe::compression::column_units* units)
   : compressed_sliced_column_storage<Allocator>(
       cudf_column, partition_size, std::move(compression_config), alloc),
     _offset_buffer(offset_element_type, alloc),
     _partition_char_array_sizes(gqe::storage_rebind_allocator_t<Allocator, cudf::size_type>(alloc))
 {
-  compress(std::move(cudf_column), memory_kind, stream, mr);
+  compress(cudf_column, stream, storage_mr, compute_mr, host_compute_mr, units);
 }
 
 template <bool large_string_mode, class Allocator>
@@ -411,10 +727,12 @@ bool string_compressed_sliced_column_storage<large_string_mode, Allocator>::is_l
  */
 template <bool large_string_mode, class Allocator>
 void string_compressed_sliced_column_storage<large_string_mode, Allocator>::compress(
-  cudf::column&& cudf_column,
-  memory_kind::type memory_kind,
+  cudf::column_view cudf_column,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr,
+  gqe::compression::column_units* units)
 {
   const size_t num_rows        = cudf_column.size();
   const size_t num_partitions  = gqe::utility::divide_round_up(num_rows, this->_partition_size);
@@ -423,89 +741,67 @@ void string_compressed_sliced_column_storage<large_string_mode, Allocator>::comp
   // First we'll compress the character array
   // These are variable length depending on the row lengths in each partition
   //
-  auto column_content = cudf_column.release();
-  auto& child_column  = column_content.children.front();
-  auto child_content  = child_column->release();
-
-  uint8_t* char_data         = reinterpret_cast<uint8_t*>(column_content.data->data());
-  offsets_type* offsets_data = reinterpret_cast<offsets_type*>(child_content.data->data());
+  // The offsets of a sliced view index the parent's characters, so neither is copied. The view's
+  // offsets start at its offset in the offsets child.
+  auto const* char_data = cudf_column.head<uint8_t>();
   std::vector<offsets_type> offsets_data_host(num_rows + 1);
-  GQE_CUDA_TRY(cudaMemcpy(
-    offsets_data_host.data(), offsets_data, child_content.data->size(), cudaMemcpyDefault));
+  // An empty strings column may have no offsets child.
+  if (num_rows > 0) {
+    auto const offsets = cudf::strings_column_view(cudf_column).offsets();
+    GQE_CUDA_TRY(cudaMemcpy(offsets_data_host.data(),
+                            offsets.head<offsets_type>() + cudf_column.offset(),
+                            offsets_data_host.size() * sizeof(offsets_type),
+                            cudaMemcpyDefault));
+  }
 
-  std::vector<rmm::device_buffer> device_uncompressed_data_buffers;
   std::vector<const void*> input_ptrs;
   std::vector<size_t> input_sizes;
-  std::vector<void*> device_ptrs;
-
-  device_uncompressed_data_buffers.reserve(num_partitions);
   input_ptrs.reserve(num_partitions);
   input_sizes.reserve(num_partitions);
-  device_ptrs.reserve(num_partitions);
   _partition_char_array_sizes.reserve(num_partitions);
   for (size_t ix_partition = 0; ix_partition < num_partitions; ix_partition++) {
     size_t start_offset        = ix_partition * this->_partition_size;
     size_t end_offset          = std::min(start_offset + this->_partition_size, num_rows);
     size_t partition_char_size = offsets_data_host[end_offset] - offsets_data_host[start_offset];
-    device_uncompressed_data_buffers.emplace_back(partition_char_size, stream, mr);
     input_ptrs.push_back(
       reinterpret_cast<const void*>(char_data + offsets_data_host[start_offset]));
     input_sizes.push_back(partition_char_size);
-    device_ptrs.push_back(reinterpret_cast<void*>(device_uncompressed_data_buffers.back().data()));
     _partition_char_array_sizes.push_back(partition_char_size);
   }
-  gqe::utility::do_batched_memcpy(device_ptrs.data(),
-                                  const_cast<void**>(input_ptrs.data()),
-                                  input_sizes.data(),
-                                  num_partitions,
-                                  stream.get());
 
-  std::vector<cudf::size_type> chars_compressed_sizes;
-  auto const chars_data_type =
-    gqe::compression::get_optimal_nvcomp_data_type(this->_data_buffer.element_type.id());
-  auto chars_buffers =
-    gqe::compression::compress_batch(this->_compression_config,
-                                     chars_data_type,
-                                     std::move(device_uncompressed_data_buffers),
-                                     this->_data_buffer.compression_format,
-                                     this->_data_buffer.compressed_size,
-                                     this->_data_buffer.uncompressed_size,
-                                     this->_data_buffer.primary_compressed_size,
-                                     this->_data_buffer.secondary_compressed_size,
-                                     chars_compressed_sizes,
-                                     memory_kind,
-                                     true /*try secondary compression*/,
-                                     stream,
-                                     mr);
-  // rmm::device_buffer does not expose ownership transfer for its allocation, so persist each
-  // compressed partition with an explicit copy into gqe::storage::buffer storage.
-  this->_data_buffer.buffers.reserve(chars_buffers.size());
-  for (auto const& chars_buffer : chars_buffers) {
-    this->_data_buffer.buffers.emplace_back(chars_buffer, stream, mr);
-  }
+  compress_into(this->_data_buffer,
+                gqe::column_part::chars,
+                this->_compression_config,
+                input_ptrs,
+                input_sizes,
+                stream,
+                storage_mr,
+                compute_mr,
+                host_compute_mr,
+                units);
 
   // Compress the null mask using the parent class method
   if (column_null_count > 0) {
     // Use do_compress here because the null mask is the same as in the normal compressed sliced
     // column Char buffers and offset arrays are set up differently for strings and can't use the
     // shared helper.
-    this->do_compress(column_content.null_mask.get(),
+    auto const null_mask = make_row_aligned_null_mask(cudf_column, stream, compute_mr);
+    this->do_compress(null_mask.data,
                       this->_null_mask_buffer,
                       num_rows,
                       num_partitions,
-                      true /*is_null_mask*/,
-                      memory_kind,
+                      gqe::column_part::null_mask,
                       stream,
-                      mr);
-    rmm::device_buffer null_mask_buffer(
-      column_content.null_mask->data(), column_content.null_mask->size(), stream, mr);
+                      storage_mr,
+                      compute_mr,
+                      host_compute_mr,
+                      units);
     this->_null_counts.reserve(num_partitions);
     for (size_t ix_partition = 0; ix_partition < num_partitions; ix_partition++) {
       // Get the null count for this partition
       size_t start_ix = ix_partition * this->_partition_size;
       size_t stop_ix  = std::min(start_ix + this->_partition_size, num_rows);
-      this->_null_counts.push_back(cudf::null_count(
-        reinterpret_cast<const uint32_t*>(null_mask_buffer.data()), start_ix, stop_ix, stream));
+      this->_null_counts.push_back(cudf::null_count(null_mask.data, start_ix, stop_ix, stream));
     }
   }
 
@@ -513,9 +809,6 @@ void string_compressed_sliced_column_storage<large_string_mode, Allocator>::comp
   // the write task isn't timed.
   input_ptrs.clear();
   input_sizes.clear();
-  device_ptrs.clear();
-  std::vector<rmm::device_buffer> device_uncompressed_offsets_buffers;
-  device_uncompressed_offsets_buffers.reserve(num_partitions);
   for (size_t ix_partition = 0; ix_partition < num_partitions; ++ix_partition) {
     size_t ix_start       = ix_partition * this->_partition_size;
     size_t ix_end         = std::min(ix_start + this->_partition_size, num_rows);
@@ -527,40 +820,18 @@ void string_compressed_sliced_column_storage<large_string_mode, Allocator>::comp
     }
     input_ptrs.push_back(reinterpret_cast<const void*>(&offsets_data_host[ix_start]));
     input_sizes.push_back(partition_rows * sizeof(offsets_type));
-    device_uncompressed_offsets_buffers.emplace_back(
-      partition_rows * sizeof(offsets_type), stream, mr);
-    device_ptrs.push_back(
-      reinterpret_cast<void*>(device_uncompressed_offsets_buffers.back().data()));
   }
-  gqe::utility::do_batched_memcpy(device_ptrs.data(),
-                                  const_cast<void**>(input_ptrs.data()),
-                                  input_sizes.data(),
-                                  num_partitions,
-                                  stream.get());
 
-  std::vector<cudf::size_type> offsets_compressed_sizes;
-  auto const offsets_data_type =
-    gqe::compression::get_optimal_nvcomp_data_type(_offset_buffer.element_type.id());
-  auto offsets_buffers =
-    gqe::compression::compress_batch(this->_compression_config,
-                                     offsets_data_type,
-                                     std::move(device_uncompressed_offsets_buffers),
-                                     _offset_buffer.compression_format,
-                                     _offset_buffer.compressed_size,
-                                     _offset_buffer.uncompressed_size,
-                                     _offset_buffer.primary_compressed_size,
-                                     _offset_buffer.secondary_compressed_size,
-                                     offsets_compressed_sizes,
-                                     memory_kind,
-                                     true /* try secondary compression */,
-                                     stream,
-                                     mr);
-  // rmm::device_buffer does not expose ownership transfer for its allocation, so persist each
-  // compressed partition with an explicit copy into gqe::storage::buffer storage.
-  _offset_buffer.buffers.reserve(offsets_buffers.size());
-  for (auto const& offsets_buffer : offsets_buffers) {
-    _offset_buffer.buffers.emplace_back(offsets_buffer, stream, mr);
-  }
+  compress_into(_offset_buffer,
+                gqe::column_part::offsets,
+                this->_compression_config,
+                input_ptrs,
+                input_sizes,
+                stream,
+                storage_mr,
+                compute_mr,
+                host_compute_mr,
+                units);
 
   stream.sync();
 }
@@ -601,51 +872,21 @@ column_compression_statistics
 string_compressed_sliced_column_storage<large_string_mode, Allocator>::get_compression_stats() const
 {
   string_compression_statistics string_stats;
-  auto const chars_compressed_size     = this->_data_buffer.compressed_size;
-  auto const chars_uncompressed_size   = this->_data_buffer.uncompressed_size;
-  auto const offsets_compressed_size   = _offset_buffer.compressed_size;
-  auto const offsets_uncompressed_size = _offset_buffer.uncompressed_size;
-
-  // Offsets buffer statistics
-  string_stats.offsets_stats.compressed_size   = static_cast<int64_t>(offsets_compressed_size);
-  string_stats.offsets_stats.uncompressed_size = static_cast<int64_t>(offsets_uncompressed_size);
-  string_stats.offsets_stats.primary_compressed_size =
-    static_cast<int64_t>(_offset_buffer.primary_compressed_size);
-  string_stats.offsets_stats.secondary_compressed_size =
-    static_cast<int64_t>(_offset_buffer.secondary_compressed_size);
-  auto const primary_format    = this->_compression_config.primary_compression_format;
-  auto const secondary_format  = this->_compression_config.secondary_compression_format;
-  auto const secondary_enabled = secondary_format != gqe::compression_format::none;
-  const bool offsets_are_compressed =
-    _offset_buffer.compression_format != gqe::compression_format::none;
-  string_stats.offsets_stats.num_compressed_row_groups = offsets_are_compressed ? 1ul : 0;
-  string_stats.offsets_stats.num_primary_compressed_row_groups =
-    (offsets_are_compressed && _offset_buffer.compression_format == primary_format) ? 1ul : 0;
-  string_stats.offsets_stats.num_secondary_compressed_row_groups =
-    (offsets_are_compressed && secondary_enabled &&
-     _offset_buffer.compression_format == secondary_format)
-      ? 1ul
-      : 0;
-
-  // Chars buffer statistics
-  string_stats.chars_stats.compressed_size   = static_cast<int64_t>(chars_compressed_size);
-  string_stats.chars_stats.uncompressed_size = static_cast<int64_t>(chars_uncompressed_size);
-  string_stats.chars_stats.primary_compressed_size =
-    static_cast<int64_t>(this->_data_buffer.primary_compressed_size);
-  string_stats.chars_stats.secondary_compressed_size =
-    static_cast<int64_t>(this->_data_buffer.secondary_compressed_size);
-  const bool chars_are_compressed =
-    this->_data_buffer.compression_format != gqe::compression_format::none;
-  string_stats.chars_stats.num_compressed_row_groups = chars_are_compressed ? 1ul : 0;
-  string_stats.chars_stats.num_primary_compressed_row_groups =
-    (chars_are_compressed && this->_data_buffer.compression_format == primary_format) ? 1ul : 0;
-  string_stats.chars_stats.num_secondary_compressed_row_groups =
-    (chars_are_compressed && secondary_enabled &&
-     this->_data_buffer.compression_format == secondary_format)
-      ? 1ul
-      : 0;
-
+  string_stats.offsets_stats = buffer_compression_stats(_offset_buffer);
+  string_stats.chars_stats   = buffer_compression_stats(this->_data_buffer);
   return column_compression_statistics(string_stats);
+}
+
+template <bool large_string_mode, class Allocator>
+std::vector<compression_unit_statistics>
+string_compressed_sliced_column_storage<large_string_mode, Allocator>::get_unit_stats() const
+{
+  auto const& config = this->_compression_config;
+  std::vector<compression_unit_statistics> units;
+  append_unit_stats(units, this->_data_buffer, gqe::column_part::chars, config);
+  append_unit_stats(units, _offset_buffer, gqe::column_part::offsets, config);
+  append_unit_stats(units, this->_null_mask_buffer, gqe::column_part::null_mask, config);
+  return units;
 }
 
 template <bool large_string_mode, class Allocator>
@@ -854,33 +1095,27 @@ compressed_sliced_column_storage<Allocator>::compressed_sliced_column_storage(
       });
   };
 
-  // Data buffer: copy the raw device buffers into allocator-aware partition storage. Each copy is
-  // async on `stream`, so synchronize before releasing the staging buffer -- the pinned/NUMA
-  // resource frees immediately (ignoring the stream). Freeing each partition as it is copied caps
-  // the transient footprint at ~one partition instead of holding an entire extra column copy.
+  // Copy the staging buffers into allocator-aware partition storage. Freeing each one in stream
+  // order once its copy is queued keeps the transient footprint at about one partition.
   _data_buffer.buffers.reserve(compressed_data_buffers.size());
   for (auto& dev : compressed_data_buffers) {
     _data_buffer.buffers.emplace_back(dev, stream, mr);
-    stream.sync();
     dev = rmm::device_buffer{};
   }
   _data_buffer.compression_format = data_format;
   _data_buffer.compressed_size    = sum_buffer_bytes(_data_buffer.buffers);
   _data_buffer.uncompressed_size  = uncompressed_data_bytes(cudf_type, static_cast<int64_t>(size));
-  attribute_compressed_size(_data_buffer, _compression_config);
 
-  // Null-mask buffer (same eager-free staging strategy as the data buffer above).
+  // The null-mask buffers are staged the same way.
   _null_mask_buffer.buffers.reserve(compressed_null_masks.size());
   for (auto& dev : compressed_null_masks) {
     _null_mask_buffer.buffers.emplace_back(dev, stream, mr);
-    stream.sync();
     dev = rmm::device_buffer{};
   }
   _null_mask_buffer.compression_format = null_mask_format;
   _null_mask_buffer.compressed_size    = sum_buffer_bytes(_null_mask_buffer.buffers);
   _null_mask_buffer.uncompressed_size =
     _null_mask_buffer.buffers.empty() ? 0 : null_mask_uncompressed_bytes(size, partition_size);
-  attribute_compressed_size(_null_mask_buffer, _compression_config);
 }
 
 template <class Allocator>
@@ -921,6 +1156,7 @@ rmm::device_buffer compressed_sliced_column_storage<Allocator>::decompress_buffe
                                      compressed_ptrs.data(),
                                      num_partitions,
                                      source.compression_format,
+                                     source.decompression_backend,
                                      stream,
                                      mr);
   return out;
@@ -985,12 +1221,11 @@ string_compressed_sliced_column_storage<large_string_mode, Allocator>::
                             std::vector<rmm::device_buffer>& src,
                             gqe::compression_format format,
                             size_t uncompressed_size) {
-    // Eager-free staging (see the fixed-width reconstruct ctor): free each partition as it is
-    // copied to cap the transient footprint at ~one partition.
+    // Free each staging buffer in stream order once its copy is queued, as the fixed-width
+    // reconstruct constructor does.
     buf.buffers.reserve(src.size());
     for (auto& dev : src) {
       buf.buffers.emplace_back(dev, stream, mr);
-      stream.sync();
       dev = rmm::device_buffer{};
     }
     buf.compression_format = format;
@@ -999,7 +1234,6 @@ string_compressed_sliced_column_storage<large_string_mode, Allocator>::
         return t + b.size();
       });
     buf.uncompressed_size = uncompressed_size;
-    attribute_compressed_size(buf, this->_compression_config);
   };
 
   // Characters (data) buffer: uncompressed size is the sum of per-partition char-array sizes.
@@ -1022,9 +1256,9 @@ template <class Allocator>
 typename compressed_sliced_column_storage<Allocator>::recompressed_null_mask
 compressed_sliced_column_storage<Allocator>::recompress_null_mask(
   gqe::compression::configuration const& target_config,
-  memory_kind::type memory_kind,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr) const
 {
   recompressed_null_mask out;
   if (_null_mask_buffer.buffers.empty()) { return out; }
@@ -1032,7 +1266,7 @@ compressed_sliced_column_storage<Allocator>::recompress_null_mask(
   size_t const num_rows       = _size;
   size_t const num_partitions = gqe::utility::divide_round_up(num_rows, _partition_size);
 
-  rmm::device_buffer null_raw = decompress_buffer_storage(_null_mask_buffer, stream, mr);
+  rmm::device_buffer null_raw = decompress_buffer_storage(_null_mask_buffer, stream, compute_mr);
   std::vector<size_t> null_partition_sizes(num_partitions);
   for (size_t i = 0; i < num_partitions; ++i) {
     size_t const row_start  = i * _partition_size;
@@ -1043,10 +1277,10 @@ compressed_sliced_column_storage<Allocator>::recompress_null_mask(
                                                cudf::data_type(cudf::type_id::INT32),
                                                null_raw,
                                                null_partition_sizes,
-                                               memory_kind,
                                                out.format,
                                                stream,
-                                               mr);
+                                               compute_mr,
+                                               host_compute_mr);
   return out;
 }
 
@@ -1057,9 +1291,9 @@ template <class Allocator>
 typename compressed_sliced_column_storage<Allocator>::recompressed_buffers
 compressed_sliced_column_storage<Allocator>::recompute_buffers(
   gqe::compression::configuration const& target_config,
-  memory_kind::type memory_kind,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr) const
 {
   size_t const num_rows       = _size;
   size_t const num_partitions = gqe::utility::divide_round_up(num_rows, _partition_size);
@@ -1067,7 +1301,7 @@ compressed_sliced_column_storage<Allocator>::recompute_buffers(
   recompressed_buffers out;
 
   // Data buffer: decompress to a contiguous buffer, then re-partition and compress.
-  rmm::device_buffer data_raw = decompress_buffer_storage(_data_buffer, stream, mr);
+  rmm::device_buffer data_raw = decompress_buffer_storage(_data_buffer, stream, compute_mr);
   std::vector<size_t> data_partition_sizes(num_partitions);
   for (size_t i = 0; i < num_partitions; ++i) {
     size_t const row_start  = i * _partition_size;
@@ -1078,12 +1312,12 @@ compressed_sliced_column_storage<Allocator>::recompute_buffers(
                                                     _cudf_type,
                                                     data_raw,
                                                     data_partition_sizes,
-                                                    memory_kind,
                                                     out.data_format,
                                                     stream,
-                                                    mr);
+                                                    compute_mr,
+                                                    host_compute_mr);
 
-  auto null_mask        = recompress_null_mask(target_config, memory_kind, stream, mr);
+  auto null_mask        = recompress_null_mask(target_config, stream, compute_mr, host_compute_mr);
   out.null_mask_buffers = std::move(null_mask.buffers);
   out.null_format       = null_mask.format;
 
@@ -1095,11 +1329,12 @@ compressed_sliced_column_storage<Allocator>::recompute_buffers(
 template <class Allocator>
 compressed_sliced_column_storage<Allocator> compressed_sliced_column_storage<Allocator>::recompress(
   gqe::compression::configuration const& target_config,
-  memory_kind::type memory_kind,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr) const
 {
-  auto buffers = recompute_buffers(target_config, memory_kind, stream, mr);
+  auto buffers = recompute_buffers(target_config, stream, compute_mr, host_compute_mr);
   // Reuse this storage's allocator so the result matches its memory kind. Secondary compression is
   // never applied here, so the flag is false.
   allocator_type const alloc(_null_counts.get_allocator());
@@ -1113,7 +1348,7 @@ compressed_sliced_column_storage<Allocator> compressed_sliced_column_storage<All
                                                      std::move(buffers.data_buffers),
                                                      std::move(buffers.null_mask_buffers),
                                                      stream,
-                                                     mr,
+                                                     storage_mr,
                                                      alloc);
 }
 
@@ -1122,11 +1357,12 @@ compressed_sliced_column_storage<Allocator>*
 compressed_sliced_column_storage<Allocator>::recompress_into_segment(
   shared_segment& segment,
   gqe::compression::configuration const& target_config,
-  memory_kind::type memory_kind,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr) const
 {
-  auto buffers = recompute_buffers(target_config, memory_kind, stream, mr);
+  auto buffers = recompute_buffers(target_config, stream, compute_mr, host_compute_mr);
   allocator_type const alloc(_null_counts.get_allocator());
   return segment.construct<compressed_sliced_column_storage<Allocator>>(
     boost::interprocess::anonymous_instance)(_size,
@@ -1139,7 +1375,7 @@ compressed_sliced_column_storage<Allocator>::recompress_into_segment(
                                              std::move(buffers.data_buffers),
                                              std::move(buffers.null_mask_buffers),
                                              stream,
-                                             mr,
+                                             storage_mr,
                                              alloc);
 }
 
@@ -1150,9 +1386,9 @@ template <bool large_string_mode, class Allocator>
 typename string_compressed_sliced_column_storage<large_string_mode, Allocator>::recompressed_buffers
 string_compressed_sliced_column_storage<large_string_mode, Allocator>::recompute_buffers(
   gqe::compression::configuration const& target_config,
-  memory_kind::type memory_kind,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr) const
 {
   size_t const num_rows       = this->_size;
   size_t const num_partitions = gqe::utility::divide_round_up(num_rows, this->_partition_size);
@@ -1160,7 +1396,8 @@ string_compressed_sliced_column_storage<large_string_mode, Allocator>::recompute
   recompressed_buffers out;
 
   // Characters: partition byte sizes are the per-partition uncompressed char-array sizes.
-  rmm::device_buffer chars_raw = this->decompress_buffer_storage(this->_data_buffer, stream, mr);
+  rmm::device_buffer chars_raw =
+    this->decompress_buffer_storage(this->_data_buffer, stream, compute_mr);
   std::vector<size_t> chars_partition_sizes(num_partitions);
   for (size_t i = 0; i < num_partitions; ++i) {
     chars_partition_sizes[i] = static_cast<size_t>(_partition_char_array_sizes[i]);
@@ -1169,13 +1406,14 @@ string_compressed_sliced_column_storage<large_string_mode, Allocator>::recompute
                                                      this->_data_buffer.element_type,
                                                      chars_raw,
                                                      chars_partition_sizes,
-                                                     memory_kind,
                                                      out.chars_format,
                                                      stream,
-                                                     mr);
+                                                     compute_mr,
+                                                     host_compute_mr);
 
   // Offsets: one offset per row in each partition.
-  rmm::device_buffer offsets_raw = this->decompress_buffer_storage(_offset_buffer, stream, mr);
+  rmm::device_buffer offsets_raw =
+    this->decompress_buffer_storage(_offset_buffer, stream, compute_mr);
   std::vector<size_t> offset_partition_sizes(num_partitions);
   for (size_t i = 0; i < num_partitions; ++i) {
     size_t const row_start    = i * this->_partition_size;
@@ -1186,12 +1424,12 @@ string_compressed_sliced_column_storage<large_string_mode, Allocator>::recompute
                                                       offset_element_type,
                                                       offsets_raw,
                                                       offset_partition_sizes,
-                                                      memory_kind,
                                                       out.offsets_format,
                                                       stream,
-                                                      mr);
+                                                      compute_mr,
+                                                      host_compute_mr);
 
-  auto null_mask        = this->recompress_null_mask(target_config, memory_kind, stream, mr);
+  auto null_mask = this->recompress_null_mask(target_config, stream, compute_mr, host_compute_mr);
   out.null_mask_buffers = std::move(null_mask.buffers);
   out.null_format       = null_mask.format;
 
@@ -1206,11 +1444,12 @@ template <bool large_string_mode, class Allocator>
 string_compressed_sliced_column_storage<large_string_mode, Allocator>
 string_compressed_sliced_column_storage<large_string_mode, Allocator>::recompress(
   gqe::compression::configuration const& target_config,
-  memory_kind::type memory_kind,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr) const
 {
-  auto buffers = recompute_buffers(target_config, memory_kind, stream, mr);
+  auto buffers = recompute_buffers(target_config, stream, compute_mr, host_compute_mr);
   // Reuse this storage's allocator so the result matches its memory kind. Secondary compression is
   // never applied here, so all is_*_secondary flags are false.
   allocator_type const alloc(this->_null_counts.get_allocator());
@@ -1227,7 +1466,7 @@ string_compressed_sliced_column_storage<large_string_mode, Allocator>::recompres
     std::move(buffers.offset_buffers),
     std::move(buffers.null_mask_buffers),
     stream,
-    mr,
+    storage_mr,
     alloc);
 }
 
@@ -1236,11 +1475,12 @@ string_compressed_sliced_column_storage<large_string_mode, Allocator>*
 string_compressed_sliced_column_storage<large_string_mode, Allocator>::recompress_into_segment(
   shared_segment& segment,
   gqe::compression::configuration const& target_config,
-  memory_kind::type memory_kind,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr) const
 {
-  auto buffers = recompute_buffers(target_config, memory_kind, stream, mr);
+  auto buffers = recompute_buffers(target_config, stream, compute_mr, host_compute_mr);
   allocator_type const alloc(this->_null_counts.get_allocator());
   return segment.construct<string_compressed_sliced_column_storage<large_string_mode, Allocator>>(
     boost::interprocess::anonymous_instance)(this->_size,
@@ -1255,7 +1495,7 @@ string_compressed_sliced_column_storage<large_string_mode, Allocator>::recompres
                                              std::move(buffers.offset_buffers),
                                              std::move(buffers.null_mask_buffers),
                                              stream,
-                                             mr,
+                                             storage_mr,
                                              alloc);
 }
 
@@ -1269,9 +1509,9 @@ template class string_compressed_sliced_column_storage<true, shared_memory_alloc
 namespace {
 
 // Reconstruct-constructor arguments read from a serialized column file, independent of where the
-// resulting storage is built (process-local heap or the shared memory segment). The device
-// buffers are allocated through the caller's `mr`, so passing a segment-backed resource lands the
-// payloads in the segment.
+// resulting storage is built (process-local heap or the shared memory segment). The partition
+// payloads are staging buffers in host compute memory. The reconstruct constructors copy them into
+// the table's memory and free them.
 struct parsed_serialized_column {
   cudf::data_type dtype;
   size_t size;
@@ -1291,8 +1531,9 @@ struct parsed_serialized_column {
 };
 
 // Parse a serialized column file into reconstruct-constructor arguments. Validates the header and
-// every length against the untrusted on-disk data, and stages each partition payload into a device
-// buffer via `mr`. Shared with both the local and the in-segment reconstruction paths.
+// every length against the untrusted on-disk data, and reads each partition payload into a buffer
+// from `mr`, which must be host-accessible and free in stream order. Shared with both the local and
+// the in-segment reconstruction paths.
 parsed_serialized_column parse_serialized_column(std::filesystem::path const& file_path,
                                                  cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref mr)
@@ -1390,55 +1631,56 @@ parsed_serialized_column parse_serialized_column(std::filesystem::path const& fi
   auto const& offset_size_bytes = strings.offset_partition_sizes();
   auto const& char_array_sizes  = strings.char_array_sizes();
 
-  // Read one partition payload into a device buffer. Check gcount() before constructing the
-  // device buffer so truncated files never result in a DMA of uninitialized host memory.
-  auto const read_partition_payload = [&](std::int32_t nbytes) -> rmm::device_buffer {
-    if (nbytes <= 0) { return rmm::device_buffer(0, stream, mr); }
-    std::vector<char> host(static_cast<size_t>(nbytes));
-    file.read(host.data(), static_cast<std::streamsize>(nbytes));
-    if (file.gcount() != static_cast<std::streamsize>(nbytes)) {
-      throw std::invalid_argument("deserialize_from_disk: truncated partition payload (expected " +
-                                  std::to_string(nbytes) + " bytes) in '" + file_path.string() +
-                                  "'");
-    }
-    rmm::device_buffer device(host.data(), static_cast<size_t>(nbytes), stream, mr);
-    // The H2D copy above reads from pageable `host` on `stream`. Synchronize before `host` is
-    // destroyed so the copy source stays valid.
-    GQE_CUDA_TRY(cudaStreamSynchronize(stream.get()));
-    return device;
+  // Allocate every payload first, so one synchronization makes all of the stream-ordered buffers
+  // usable on the host.
+  auto const allocate_payload = [&](std::int32_t nbytes) {
+    return rmm::device_buffer(static_cast<size_t>(std::max(nbytes, std::int32_t{0})), stream, mr);
   };
-
   std::vector<cudf::size_type> null_counts;
   std::vector<rmm::device_buffer> data_buffers;
   std::vector<rmm::device_buffer> null_mask_buffers;
+  std::vector<rmm::device_buffer> offset_buffers;
   data_buffers.reserve(num_partitions);
   for (size_t i = 0; i < num_partitions; ++i) {
-    data_buffers.push_back(read_partition_payload(data_size_bytes[i]));
+    data_buffers.push_back(allocate_payload(data_size_bytes[i]));
   }
   if (has_null_mask) {
     null_counts.resize(num_partitions);
     null_mask_buffers.reserve(num_partitions);
     for (size_t i = 0; i < num_partitions; ++i) {
       null_counts[i] = static_cast<cudf::size_type>(null_count_values[i]);
-      null_mask_buffers.push_back(read_partition_payload(null_size_bytes[i]));
+      null_mask_buffers.push_back(allocate_payload(null_size_bytes[i]));
     }
   }
-
   // Offset partition payloads follow the chars and null-mask payloads for string columns.
-  std::vector<rmm::device_buffer> offset_buffers;
   if (is_string) {
     offset_buffers.reserve(num_partitions);
     for (size_t i = 0; i < num_partitions; ++i) {
-      offset_buffers.push_back(read_partition_payload(offset_size_bytes[i]));
+      offset_buffers.push_back(allocate_payload(offset_size_bytes[i]));
     }
   }
+  stream.sync();
+
+  // Read the payloads in file order, straight into the buffers.
+  auto const read_payloads = [&](std::vector<rmm::device_buffer>& buffers) {
+    for (auto& buffer : buffers) {
+      if (buffer.is_empty()) { continue; }
+      auto const nbytes = static_cast<std::streamsize>(buffer.size());
+      file.read(static_cast<char*>(buffer.data()), nbytes);
+      if (file.gcount() != nbytes) {
+        throw std::invalid_argument(
+          "deserialize_from_disk: truncated partition payload (expected " + std::to_string(nbytes) +
+          " bytes) in '" + file_path.string() + "'");
+      }
+    }
+  };
+  read_payloads(data_buffers);
+  read_payloads(null_mask_buffers);
+  read_payloads(offset_buffers);
 
   if (file.fail()) {
     throw std::runtime_error("deserialize_from_disk: read error for '" + file_path.string() + "'");
   }
-
-  // Ensure host->device copies complete before the buffers are handed to the column.
-  GQE_CUDA_TRY(cudaStreamSynchronize(stream.get()));
 
   std::vector<cudf::size_type> partition_char_sizes;
   if (is_string) {
@@ -1498,16 +1740,18 @@ std::unique_ptr<compressed_sliced_column_interface> compressed_sliced_column::de
   std::string const& column_name,
   gqe::compression::configuration const& compression_config,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  memory_kind::type recompression_memory_kind)
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref compute_mr,
+  rmm::device_async_resource_ref host_compute_mr)
 {
-  parsed_serialized_column parsed = parse_serialized_column(file_path, stream, mr);
+  parsed_serialized_column parsed = parse_serialized_column(file_path, stream, host_compute_mr);
 
   std::unique_ptr<compressed_sliced_column_interface> result;
   if (parsed.is_string) {
-    result = parsed.large_string
-               ? make_local_string_column<true>(std::move(parsed), compression_config, stream, mr)
-               : make_local_string_column<false>(std::move(parsed), compression_config, stream, mr);
+    result = parsed.large_string ? make_local_string_column<true>(
+                                     std::move(parsed), compression_config, stream, storage_mr)
+                                 : make_local_string_column<false>(
+                                     std::move(parsed), compression_config, stream, storage_mr);
   } else {
     result = std::make_unique<compressed_sliced_column>(parsed.size,
                                                         parsed.partition_size,
@@ -1519,7 +1763,7 @@ std::unique_ptr<compressed_sliced_column_interface> compressed_sliced_column::de
                                                         std::move(parsed.data_buffers),
                                                         std::move(parsed.null_mask_buffers),
                                                         stream,
-                                                        mr);
+                                                        storage_mr);
   }
 
   // Secondary-compression on load: if the run enables a secondary codec, re-encode the loaded
@@ -1530,7 +1774,7 @@ std::unique_ptr<compressed_sliced_column_interface> compressed_sliced_column::de
     secondary_config.secondary_compression_format = gqe::compression_format::none;
 
     auto recompressed =
-      result->recompress_buffers(secondary_config, recompression_memory_kind, stream, mr);
+      result->recompress_buffers(secondary_config, stream, storage_mr, compute_mr, host_compute_mr);
     double const primary_ratio   = result->get_compression_ratio();
     double const secondary_ratio = recompressed->get_compression_ratio();
     bool const secondary_passes =
@@ -1551,10 +1795,10 @@ std::unique_ptr<compressed_sliced_column_interface> compressed_sliced_column::de
       secondary_better,
       keep_secondary ? "secondary" : "primary");
     if (keep_secondary) {
-      result->deallocate(stream, mr);
+      result->deallocate(stream, storage_mr);
       return recompressed;
     }
-    recompressed->deallocate(stream, mr);
+    recompressed->deallocate(stream, storage_mr);
   }
   return result;
 }
@@ -1565,16 +1809,17 @@ deserialized_column_storage deserialize_column_into_segment(
   std::filesystem::path const& file_path,
   gqe::compression::configuration const& compression_config,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref host_compute_mr)
 {
-  parsed_serialized_column parsed = parse_serialized_column(file_path, stream, mr);
+  parsed_serialized_column parsed = parse_serialized_column(file_path, stream, host_compute_mr);
   auto const num_rows             = static_cast<int64_t>(parsed.size);
 
   // This reconstructs the column in its on-disk (primary) codec. Secondary-compression on load for
   // shared tables is applied by the caller (shared_in_memory_table::deserialize_table_from_disk),
   // which recompresses the built segment storage and keeps whichever representation wins.
 
-  // `mr` must be segment-backed so the partition payloads live in the segment.
+  // `storage_mr` must be segment-backed so the partition payloads live in the segment.
   if (parsed.is_string) {
     if (parsed.large_string) {
       using storage_t = shared_string_compressed_sliced_column_storage<true>;
@@ -1591,7 +1836,7 @@ deserialized_column_storage deserialize_column_into_segment(
         std::move(parsed.offset_buffers),
         std::move(parsed.null_mask_buffers),
         stream,
-        mr,
+        storage_mr,
         alloc);
       return {column_storage_handle(column_layout::large_string_compressed_sliced,
                                     segment.get_handle_from_address(storage)),
@@ -1611,7 +1856,7 @@ deserialized_column_storage deserialize_column_into_segment(
       std::move(parsed.offset_buffers),
       std::move(parsed.null_mask_buffers),
       stream,
-      mr,
+      storage_mr,
       alloc);
     return {column_storage_handle(column_layout::string_compressed_sliced,
                                   segment.get_handle_from_address(storage)),
@@ -1630,7 +1875,7 @@ deserialized_column_storage deserialize_column_into_segment(
     std::move(parsed.data_buffers),
     std::move(parsed.null_mask_buffers),
     stream,
-    mr,
+    storage_mr,
     alloc);
   return {column_storage_handle(column_layout::compressed_sliced,
                                 segment.get_handle_from_address(storage)),

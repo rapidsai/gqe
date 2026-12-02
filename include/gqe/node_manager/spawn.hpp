@@ -148,8 +148,7 @@ struct spawn_result {
  * @param num_ranks Number of task managers to spawn.
  * @param log_address Dedicated log-stream endpoint exposed by the node manager.
  * @return Process group and gRPC channels for all spawned processes.
- * @throws std::runtime_error if any spawn or health check fails, or if a task manager exits before
- * all of them are reachable. The error then names the rank and how it exited.
+ * @throws std::runtime_error if any spawn or health check fails.
  */
 [[nodiscard]] spawn_result spawn_task_managers(std::string_view binary,
                                                int base_port,

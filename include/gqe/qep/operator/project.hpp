@@ -42,7 +42,7 @@ namespace qep {
  * those views. The original input columns are unchanged, and the valid-mask state is passed through
  * to the output.
  */
-class project_task : public stateless_transform_task {
+class project_task : public optional_transform_task {
  public:
   /**
    * @brief Construct a projection task.
@@ -52,7 +52,7 @@ class project_task : public stateless_transform_task {
   explicit project_task(std::vector<std::unique_ptr<gqe::expression>> output_expressions);
 
   /**
-   * @copydoc stateless_transform_task::next
+   * @copydoc optional_transform_task::next
    */
   [[nodiscard]] std::optional<state_container> next(
     state_container_view inputs,

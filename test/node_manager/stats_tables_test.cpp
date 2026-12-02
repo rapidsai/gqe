@@ -42,18 +42,14 @@ namespace {
 cudf::data_type int32_type() { return cudf::data_type{cudf::type_id::INT32}; }
 cudf::data_type string_type() { return cudf::data_type{cudf::type_id::STRING}; }
 
-/// Build a fixed_width_compression_statistics with all seven fields set to distinct, recognizable
+/// Build a fixed_width_compression_statistics with all three fields set to distinct, recognizable
 /// values derived from `base` so the test can assert exact field placement.
 fixed_width_compression_statistics make_fixed_width(std::int64_t base)
 {
   return fixed_width_compression_statistics{
-    .num_compressed_row_groups           = static_cast<std::size_t>(base + 1),
-    .compressed_size                     = base + 2,
-    .uncompressed_size                   = base + 3,
-    .primary_compressed_size             = base + 4,
-    .secondary_compressed_size           = base + 5,
-    .num_primary_compressed_row_groups   = static_cast<std::size_t>(base + 6),
-    .num_secondary_compressed_row_groups = static_cast<std::size_t>(base + 7),
+    .num_compressed_row_groups = static_cast<std::size_t>(base + 1),
+    .compressed_size           = base + 2,
+    .uncompressed_size         = base + 3,
   };
 }
 
@@ -104,6 +100,8 @@ TEST_F(StatsTablesTest, IsStatsTable)
 {
   EXPECT_TRUE(is_stats_table(table_stats_table_name));
   EXPECT_TRUE(is_stats_table(column_stats_table_name));
+  EXPECT_TRUE(is_stats_table(unit_stats_table_name));
+  EXPECT_TRUE(is_stats_table(unit_candidate_stats_table_name));
   EXPECT_FALSE(is_stats_table("region"));
   EXPECT_FALSE(is_stats_table("_gqe_other"));
 }
@@ -202,6 +200,23 @@ class StatsProjectionTest : public gqe::test::BaseFixture {
       .column_id         = 1,
       .compression_stats = string_compression_statistics{.offsets_stats = make_fixed_width(20),
                                                          .chars_stats   = make_fixed_width(30)}};
+    // The values of `id` in row group 3, stored in ANS on the SMs after two candidates, and the
+    // characters of `name`, stored uncompressed.
+    stats.unit_stats = {{.column_id         = 0,
+                         .part              = column_part::value,
+                         .row_group         = 3,
+                         .element_type      = cudf::type_id::INT32,
+                         .format            = compression_format::ans,
+                         .backend           = decompression_backend::sm,
+                         .uncompressed_size = 400,
+                         .compressed_size   = 100,
+                         .candidates = {{compression_format::ans, decompression_backend::sm, 100},
+                                        {compression_format::lz4, decompression_backend::de, 150}}},
+                        {.column_id         = 1,
+                         .part              = column_part::chars,
+                         .element_type      = cudf::type_id::INT8,
+                         .uncompressed_size = 50,
+                         .compressed_size   = 50}};
     _catalog->append_table_statistics("data", stats);
 
     // A file-backed table and the statistics tables must be excluded from the projection.
@@ -287,8 +302,6 @@ TEST_F(StatsProjectionTest, ColumnStatsString)
 
   // Aggregate row-group counts are null for a string column (authoritative counts live per-buffer).
   EXPECT_TRUE(int64_col(*batch, "num_compressed_row_groups")->IsNull(row));
-  EXPECT_TRUE(int64_col(*batch, "num_primary_compressed_row_groups")->IsNull(row));
-  EXPECT_TRUE(int64_col(*batch, "num_secondary_compressed_row_groups")->IsNull(row));
 
   // Per-buffer breakdown is populated.
   EXPECT_EQ(int64_col(*batch, "offsets_compressed_size")->Value(row), 22);
@@ -307,12 +320,55 @@ TEST_F(StatsProjectionTest, ColumnStatsExcludesFileBackedAndStatsTables)
   EXPECT_EQ(find_column_row(*batch, "ext", "x"), -1);
 }
 
+/// One row per unit, named by table, column, part and row group. An uncompressed unit has no
+/// backend.
+TEST_F(StatsProjectionTest, UnitStats)
+{
+  auto batch = project_unit_stats(*_catalog);
+  ASSERT_EQ(batch->num_rows(), 2);
+
+  EXPECT_EQ(string_col(*batch, "table_name")->GetString(0), "data");
+  EXPECT_EQ(string_col(*batch, "column_name")->GetString(0), "id");
+  EXPECT_EQ(string_col(*batch, "part")->GetString(0), "value");
+  EXPECT_EQ(int64_col(*batch, "row_group")->Value(0), 3);
+  EXPECT_EQ(string_col(*batch, "element_type")->GetString(0), "INT32");
+  EXPECT_EQ(string_col(*batch, "format")->GetString(0), "ans");
+  EXPECT_EQ(string_col(*batch, "backend")->GetString(0), "sm");
+  EXPECT_EQ(int64_col(*batch, "uncompressed_size")->Value(0), 400);
+  EXPECT_EQ(int64_col(*batch, "compressed_size")->Value(0), 100);
+
+  EXPECT_EQ(string_col(*batch, "column_name")->GetString(1), "name");
+  EXPECT_EQ(string_col(*batch, "part")->GetString(1), "chars");
+  EXPECT_EQ(string_col(*batch, "format")->GetString(1), "none");
+  EXPECT_EQ(string_col(*batch, "backend")->GetString(1), "none");
+}
+
+/// One row per candidate, named like its unit.
+TEST_F(StatsProjectionTest, UnitCandidateStats)
+{
+  auto batch = project_unit_candidate_stats(*_catalog);
+  ASSERT_EQ(batch->num_rows(), 2);
+  for (std::int64_t row = 0; row < 2; ++row) {
+    EXPECT_EQ(string_col(*batch, "column_name")->GetString(row), "id");
+    EXPECT_EQ(string_col(*batch, "part")->GetString(row), "value");
+    EXPECT_EQ(int64_col(*batch, "row_group")->Value(row), 3);
+  }
+  EXPECT_EQ(string_col(*batch, "format")->GetString(0), "ans");
+  EXPECT_EQ(string_col(*batch, "backend")->GetString(0), "sm");
+  EXPECT_EQ(int64_col(*batch, "compressed_size")->Value(0), 100);
+  EXPECT_EQ(string_col(*batch, "format")->GetString(1), "lz4");
+  EXPECT_EQ(string_col(*batch, "backend")->GetString(1), "de");
+  EXPECT_EQ(int64_col(*batch, "compressed_size")->Value(1), 150);
+}
+
 TEST_F(StatsProjectionTest, EmptyCatalogProducesZeroRows)
 {
   gqe::catalog empty{get_task_manager_ctx()};
   register_stats_tables(empty);  // only the (excluded) stats tables exist
   EXPECT_EQ(project_table_stats(empty)->num_rows(), 0);
   EXPECT_EQ(project_column_stats(empty)->num_rows(), 0);
+  EXPECT_EQ(project_unit_stats(empty)->num_rows(), 0);
+  EXPECT_EQ(project_unit_candidate_stats(empty)->num_rows(), 0);
 }
 
 }  // namespace

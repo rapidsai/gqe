@@ -156,7 +156,6 @@ message BoundedHashAggregateRelation {
   message Value {
     int32 aggregation_kind = 1;  // cudf::aggregation::Kind
     optional int32 value_index = 2;
-    bool value_not_null = 3;
   }
 
   PhysicalRelation child = 1;

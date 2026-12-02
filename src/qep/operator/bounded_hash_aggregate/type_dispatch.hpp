@@ -30,7 +30,7 @@
 
 namespace gqe {
 namespace qep {
-namespace bounded_hash_aggregate::detail {
+namespace bounded_hash_aggregate_detail {
 
 /**
  * @brief Runtime type dispatch of the bounded hash aggregate.
@@ -160,6 +160,6 @@ struct eight_byte_storage_fn {
   return cudf::type_dispatcher(type, eight_byte_storage_fn{});
 }
 
-}  // namespace bounded_hash_aggregate::detail
+}  // namespace bounded_hash_aggregate_detail
 }  // namespace qep
 }  // namespace gqe

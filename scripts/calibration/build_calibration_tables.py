@@ -3,22 +3,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Build src/optimizer/calibration/<profile>.cpp, the calibration profile of one GPU.
+"""Build src/optimizer/calibration_tables_<profile>.cpp, the calibration profile of one GPU.
 
-Reads the `cr_tp.db3` that `gqe-decompression-report` (gqe-bench) writes and derives:
+Reads the `cr_tp.db3` that `gqe-decompression-report` (gqe-bench) writes and derives, in SQL:
 
-  SM table         p50 SM decode throughput by nvCOMP data type, format and compression ratio
-  DE table         p50 LZ4 decode throughput on the decompression engine (DE)
+  SM table         p50 SM decode throughput by physical type, format and compression ratio
+  engine table     p50 decode throughput of the --de-formats on the decompression engine
   bandwidth        total bytes over total time of the large host-to-device copies
-  SM advantage     the speedup T_DE / T_SM above which selection picks the SM format, set to a
-                   percentile (--sm-advantage-percentile, default p50) over the measured buffers
+  SM advantage     p25 over the measured buffers of T_DE / T_SM
 
 The inputs are the tables `raw_samples` (one row per buffer, format, backend and repetition),
 `h2d_transfers` (one row per host-to-device copy) and `run_info` (the GPU, hosts, dates, GQE
 revision and zone map partition size of the runs), which name the GPU and fill the header. Pass
-several databases when formats were measured in separate runs.
+several databases when formats were measured in separate runs. The quantiles use SQLite's
+`percentile_cont`, which the GQE build container has.
 
-See docs/tuning/automatic-compression-calibration.md for the definitions and for adding a GPU.
+See docs/tuning/automatic-compression-calibration.md for the definitions, for adding a GPU and for
+a GPU without a decompression engine (--sm-only).
 
 Usage:
   scripts/calibration/build_calibration_tables.py cr_tp.db3 --profile gb300
@@ -34,15 +35,17 @@ import sys
 import textwrap
 from pathlib import Path
 
-NVCOMP_DATA_TYPES = ("CHAR", "INT", "LONGLONG")
-SM_FORMATS = ("ans", "bitpacking", "cascaded")
-DE_FORMAT = "lz4"
+PHYSICAL_TYPES = ("CHAR", "INT", "LONGLONG")
+# The candidates of automatic selection, automatic_sm_formats and automatic_de_formats in
+# include/gqe/optimizer/compression_cost_model.hpp, so a profile has a curve for every one measured.
+DEFAULT_SM_FORMATS = ("ans", "bitcomp", "bitpacking", "cascaded", "lz4", "snappy")
+DEFAULT_DE_FORMATS = ("lz4", "snappy")
 DE_BACKEND = "de"
+SM_BACKEND = "sm"
 # The columns that name one measured buffer. A double and a decimal sweep measure the same column
 # as two buffers.
 BUFFER_KEY = 'source_table, "column", decimal_type, column_part'
-INVALID_STATUSES = ("overlapping_ranges",)
-MIB = 2**20
+VOID_STATUSES = ("overlapping_ranges",)
 GIB = 2**30
 COLUMN_LIMIT = 100  # .clang-format column limit, so regenerating is idempotent
 
@@ -71,19 +74,13 @@ def sql_list(values: tuple[str, ...]) -> str:
 
 
 def require_percentile_cont(conn: sqlite3.Connection) -> None:
-    """Exit when this SQLite has no percentile_cont, which every percentile below is computed with.
-
-    percentile_cont is part of SQLite's percentile extension (https://sqlite.org/percentile.html),
-    which not every SQLite package includes. The SQLite of the GQE build container's Python
-    (/conda/envs/gqe) does.
-    """
+    """Exit when this SQLite has no percentile_cont, which the quantiles below are computed with."""
     try:
         conn.execute("SELECT percentile_cont(1, 0.5)").fetchone()
     except sqlite3.OperationalError:
         sys.exit(
-            f"SQLite {sqlite3.sqlite_version} has no percentile_cont "
-            "(https://sqlite.org/percentile.html). Use a Python whose SQLite includes it, such as "
-            "the one in the GQE build container."
+            f"SQLite {sqlite3.sqlite_version} has no percentile_cont. Run the script with the "
+            "Python of the GQE build container, whose SQLite has it."
         )
 
 
@@ -140,15 +137,13 @@ def describe(
     calibrated_on: str,
     run_info: dict[str, str] | None,
     measured_samples: int,
-    min_bytes: int,
-    sm_advantage_percentile: float,
+    min_bytes: float,
     note: str | None,
 ) -> str:
     """What was measured, for the header: the GPU, and the conditions of the runs when known."""
     method = (
-        f"p50 of one NVTX range per decompressed buffer of at least {min_bytes / MIB:g} MiB, "
-        f"{measured_samples} measured samples per point, SM advantage at "
-        f"p{sm_advantage_percentile:g}"
+        f"p50 of one NVTX range per decompressed buffer of at least {min_bytes / 1e6:g} MB, "
+        f"{measured_samples} measured samples per point"
     )
     if run_info is None:
         description = f"{calibrated_on} measurements: {method}"
@@ -168,67 +163,69 @@ def check_runs_are_valid(conn: sqlite3.Connection) -> None:
     """Exit when no sample was measured or a run's per-buffer attribution does not hold."""
     if conn.execute("SELECT COUNT(*) FROM raw_samples").fetchone()[0] == 0:
         sys.exit("the database has no raw samples")
-    invalid = conn.execute(
+    void = conn.execute(
         f"SELECT DISTINCT decode_status FROM raw_samples WHERE decode_status IN "
-        f"({sql_list(INVALID_STATUSES)})"
+        f"({sql_list(VOID_STATUSES)})"
     ).fetchall()
-    if invalid:
+    if void:
         sys.exit(
-            f"the run has {sorted(row[0] for row in invalid)} rows, so the per-buffer attribution "
-            "does not hold and the run is invalid"
+            f"the run has {sorted(row[0] for row in void)} rows, so the per-buffer attribution is "
+            "not valid and the run is void"
         )
 
 
-def read_measured_samples(conn: sqlite3.Connection) -> int:
-    """The number of measured samples per point: the most repetitions of any buffer, format and
-    backend."""
-    (measured_samples,) = conn.execute(
-        "SELECT MAX(repetitions) FROM (SELECT COUNT(*) AS repetitions FROM raw_samples "
-        f"GROUP BY {BUFFER_KEY}, format, backend)"
-    ).fetchone()
-    return measured_samples
-
-
-def create_decoded_samples_view(conn: sqlite3.Connection, min_bytes: int) -> None:
+def create_decoded_samples_view(conn: sqlite3.Connection, min_bytes: float) -> None:
     """The view `decoded_samples` of the samples that can be calibrated.
 
     A sample qualifies when it decoded, its buffer has at least `min_bytes` and it compressed.
     """
-    # A view cannot take bound parameters, so min_bytes is inlined as an integer literal.
+    # A view cannot take bound parameters, so min_bytes is inlined as a float literal.
     conn.execute(
         f"""
         CREATE TEMP VIEW decoded_samples AS
-        SELECT nvcomp_physical_type AS nvcomp_data_type, format, backend,
-               ROUND(measured_ratio, 4) AS ratio, throughput_GiBps,
+        SELECT nvcomp_physical_type AS physical_type, format, backend,
+               ROUND(measured_ratio, 4) AS ratio, throughput_GiBps AS throughput,
                compressed_bytes, uncompressed_bytes, {BUFFER_KEY}
         FROM raw_samples
         WHERE throughput_GiBps IS NOT NULL
-          AND nvcomp_physical_type IN ({sql_list(NVCOMP_DATA_TYPES)})
+          AND nvcomp_physical_type IN ({sql_list(PHYSICAL_TYPES)})
           AND compressed_bytes < uncompressed_bytes
-          AND uncompressed_bytes >= {int(min_bytes)}"""
+          AND uncompressed_bytes >= {float(min_bytes)!r}"""
     )
 
 
 def read_points(conn: sqlite3.Connection, where: str, min_samples: int) -> list[tuple]:
-    """The (nvCOMP data type, format, ratio, p50 throughput) buckets of the samples matching
-    `where`, sorted by nvCOMP data type, then format, then ratio."""
+    """The (physical type, format, ratio, p50) buckets of the samples matching `where`."""
     return conn.execute(
         f"""
-        SELECT nvcomp_data_type, format, ratio, percentile_cont(throughput_GiBps, 0.5)
+        SELECT physical_type, format, ratio, percentile_cont(throughput, 0.5)
         FROM decoded_samples
         WHERE {where}
-        GROUP BY nvcomp_data_type, format, ratio
-        HAVING COUNT(*) >= ?
-        ORDER BY nvcomp_data_type, format, ratio""",
+        GROUP BY physical_type, format, ratio
+        HAVING COUNT(*) >= ?""",
         (min_samples,),
     ).fetchall()
 
 
-SM_WHERE = f"format IN ({sql_list(SM_FORMATS)})"
-DE_WHERE = f"format = '{DE_FORMAT}' AND backend = '{DE_BACKEND}'"
+def sm_where(sm_formats: tuple[str, ...], engine_formats: tuple[str, ...]) -> str:
+    """The SM samples of the given formats.
+
+    A format only the SMs decode, such as ANS, is measured on the `auto` or the `sm` backend, and
+    both are the SMs. A format in `engine_formats`, such as LZ4, takes its `sm` rows only, because
+    `auto` lets nvCOMP choose, which on a GPU with an engine is the engine.
+    """
+    return (
+        f"format IN ({sql_list(sm_formats)}) AND backend != '{DE_BACKEND}'"
+        f" AND (format NOT IN ({sql_list(engine_formats)}) OR backend = '{SM_BACKEND}')"
+    )
 
 
-def read_bandwidth_gibps(conn: sqlite3.Connection, min_h2d_bytes: int) -> float:
+def de_where(de_formats: tuple[str, ...]) -> str:
+    """The engine samples of the given formats."""
+    return f"format IN ({sql_list(de_formats)}) AND backend = '{DE_BACKEND}'"
+
+
+def read_bandwidth_gibps(conn: sqlite3.Connection, min_h2d_bytes: float) -> float:
     """Total bytes over total time of the large host-to-device copies, in GiB/s.
 
     This is the byte-weighted harmonic mean of the copy rates. The cost model charges a buffer
@@ -242,39 +239,45 @@ def read_bandwidth_gibps(conn: sqlite3.Connection, min_h2d_bytes: int) -> float:
         (min_h2d_bytes,),
     ).fetchone()
     if row[0] is None:
-        sys.exit(
-            f"no host-to-device copy of at least {min_h2d_bytes / MIB:g} MiB to measure bandwidth"
-        )
+        sys.exit(f"no host-to-device copy of at least {min_h2d_bytes:g} bytes to measure bandwidth")
     return row[0]
 
 
 def read_sm_advantage(
-    conn: sqlite3.Connection, bandwidth_gibps: float, percentile: float
+    conn: sqlite3.Connection,
+    bandwidth_gibps: float,
+    sm_formats: tuple[str, ...] = DEFAULT_SM_FORMATS,
+    de_formats: tuple[str, ...] = DEFAULT_DE_FORMATS,
 ) -> tuple[float, int]:
-    """The `percentile` (0 to 100) of T_DE / T_SM over the buffers that both a DE and an SM format
-    compress, and how many buffers it ranks. Neither side counts the uncompressed copy, which
-    selection compares with the winner separately and without the advantage."""
+    """The p25 of T_DE / T_SM over the buffers that both an engine and an SM format compress, and
+    how many buffers it ranks. Neither side counts the uncompressed copy, which selection compares
+    with the winner separately and without the advantage."""
     row = conn.execute(
         f"""
         WITH format_time AS (
           SELECT {BUFFER_KEY}, format, backend,
                  MAX(compressed_bytes) / {GIB}.0 / :bandwidth
-                   + MAX(uncompressed_bytes) / {GIB}.0 / percentile_cont(throughput_GiBps, 0.5)
+                   + MAX(uncompressed_bytes) / {GIB}.0 / percentile_cont(throughput, 0.5)
                    AS seconds
           FROM decoded_samples GROUP BY {BUFFER_KEY}, format, backend),
-        de_time AS (
+        engine_time AS (
           SELECT {BUFFER_KEY}, MIN(seconds) AS seconds FROM format_time
-          WHERE {DE_WHERE} GROUP BY {BUFFER_KEY}),
+          WHERE {de_where(de_formats)} GROUP BY {BUFFER_KEY}),
         sm_time AS (
           SELECT {BUFFER_KEY}, MIN(seconds) AS seconds FROM format_time
-          WHERE {SM_WHERE} GROUP BY {BUFFER_KEY})
-        SELECT COUNT(*), percentile_cont(de_time.seconds / sm_time.seconds, :fraction)
-        FROM de_time JOIN sm_time USING ({BUFFER_KEY})""",
-        {"bandwidth": bandwidth_gibps, "fraction": percentile / 100},
+          WHERE {sm_where(sm_formats, de_formats)} GROUP BY {BUFFER_KEY})
+        SELECT COUNT(*), percentile_cont(engine_time.seconds / sm_time.seconds, 0.25)
+        FROM engine_time JOIN sm_time USING ({BUFFER_KEY})""",
+        {"bandwidth": bandwidth_gibps},
     ).fetchone()
     if row is None or row[1] is None:
-        sys.exit("no buffer has both a DE and an SM representation to rank")
+        sys.exit("no buffer has both an engine and an SM representation to rank")
     return row[1], row[0]
+
+
+def sort_key(point: tuple, format_order: tuple[str, ...]) -> tuple[int, int, float]:
+    """Order points by physical type, then format in @p format_order, then ratio."""
+    return (PHYSICAL_TYPES.index(point[0]), format_order.index(point[1]), point[2])
 
 
 def braced_initializer(fields: list[str]) -> list[str]:
@@ -288,13 +291,15 @@ def braced_initializer(fields: list[str]) -> list[str]:
     return lines
 
 
-def render_points(name: str, rows: list[tuple]) -> list[str]:
-    """A constexpr array of throughput points, in the order of `rows`."""
+def render_points(name: str, rows: list[tuple], format_order: tuple[str, ...]) -> list[str]:
+    """A constexpr array of throughput points, sorted by `sort_key`."""
+    if not rows:
+        return [f"constexpr std::array<throughput_point, 0> {name}{{}};", ""]
     lines = [f"constexpr auto {name} = std::to_array<throughput_point>({{"]
-    for nvcomp_data_type, fmt, ratio, p50 in rows:
+    for physical_type, fmt, ratio, p50 in sorted(rows, key=lambda row: sort_key(row, format_order)):
         lines += braced_initializer(
             [
-                f"NVCOMP_TYPE_{nvcomp_data_type}",
+                f"NVCOMP_TYPE_{physical_type}",
                 f"gqe::compression_format::{fmt}",
                 f"{ratio:.4f}",
                 f"{p50:.4f}",
@@ -311,8 +316,11 @@ def render(
     de_rows: list[tuple],
     bandwidth_gibps: float,
     sm_advantage: float,
+    sm_formats: tuple[str, ...] = DEFAULT_SM_FORMATS,
+    de_formats: tuple[str, ...] = DEFAULT_DE_FORMATS,
 ) -> str:
     """The C++ source of one profile."""
+    format_order = (*sm_formats, *de_formats)
     header = textwrap.wrap(
         f"Generated by scripts/calibration/build_calibration_tables.py from {provenance}; do not "
         "edit. Throughputs and the bandwidth are in GiB/s.",
@@ -328,7 +336,7 @@ def render(
             "",
             *header,
             "",
-            '#include "tables.hpp"',
+            '#include "calibration_tables.hpp"',
             "",
             "#include <array>",
             "",
@@ -336,8 +344,8 @@ def render(
             "",
             "namespace {",
             "",
-            *render_points("sm_points", sm_rows),
-            *render_points("de_points", de_rows),
+            *render_points("sm_points", sm_rows, format_order),
+            *render_points("de_points", de_rows, format_order),
             "}  // namespace",
             "",
             f"calibration_profile const& {profile}_profile()",
@@ -377,33 +385,39 @@ def main() -> None:
     parser.add_argument(
         "--output-dir",
         type=Path,
-        default=Path(__file__).resolve().parents[2] / "src" / "optimizer" / "calibration",
+        default=Path(__file__).resolve().parents[2] / "src" / "optimizer",
     )
     parser.add_argument(
-        "--min-bytes",
-        type=int,
-        default=100 * MIB,
-        help="drop buffers below this many bytes (default 100 MiB)",
+        "--min-bytes", type=float, default=1e8, help="drop buffers below this size (default 100 MB)"
     )
     parser.add_argument(
         "--min-samples", type=int, default=5, help="drop buckets with fewer samples (default 5)"
     )
     parser.add_argument(
         "--min-h2d-bytes",
-        type=int,
-        default=64 * MIB,
-        help="ignore copies below this many bytes when measuring bandwidth (default 64 MiB)",
+        type=float,
+        default=64e6,
+        help="ignore smaller copies when measuring bandwidth (default 64 MB)",
     )
     parser.add_argument(
-        "--sm-advantage-percentile",
-        type=float,
-        default=50,
-        help="percentile (0 to 100) of T_DE / T_SM over the measured buffers that becomes the SM "
-        "advantage; about this share of the buffers stays on the DE (default 50)",
+        "--sm-formats",
+        default=",".join(DEFAULT_SM_FORMATS),
+        help="comma-separated formats of the SM table (default %(default)s)",
+    )
+    parser.add_argument(
+        "--de-formats",
+        default=",".join(DEFAULT_DE_FORMATS),
+        help="comma-separated formats of the engine table (default %(default)s)",
+    )
+    parser.add_argument(
+        "--sm-only",
+        action="store_true",
+        help="GPU without a decompression engine: empty engine table, SM advantage stored as 1.0 "
+        "and never read (default: when the databases have no engine sample)",
     )
     args = parser.parse_args()
-    if not 0 <= args.sm_advantage_percentile <= 100:
-        parser.error("--sm-advantage-percentile must be between 0 and 100")
+    sm_formats = tuple(args.sm_formats.split(","))
+    de_formats = tuple(args.de_formats.split(","))
 
     conn = open_database(args.databases)
     require_percentile_cont(conn)
@@ -415,21 +429,38 @@ def main() -> None:
     profile = args.profile
     if not re.fullmatch(r"[a-z][a-z0-9_]*", profile):
         sys.exit(f"the profile name {profile!r} must be a lower case C++ identifier")
-    measured_samples = read_measured_samples(conn)
+    (measured_samples,) = conn.execute(
+        "SELECT MAX(repetitions) FROM (SELECT COUNT(*) AS repetitions FROM raw_samples "
+        f"GROUP BY {BUFFER_KEY}, format, backend)"
+    ).fetchone()
+    # gqe-decompression-bench measures no engine pair on a GPU without the engine.
+    (engine_samples,) = conn.execute(
+        f"SELECT COUNT(*) FROM raw_samples WHERE backend = '{DE_BACKEND}'"
+    ).fetchone()
+    sm_only = args.sm_only or engine_samples == 0
     create_decoded_samples_view(conn, args.min_bytes)
-    sm_rows = read_points(conn, SM_WHERE, args.min_samples)
-    de_rows = read_points(conn, DE_WHERE, args.min_samples)
-    if not sm_rows or not de_rows:
+    engine_formats = () if sm_only else de_formats
+    sm_rows = read_points(conn, sm_where(sm_formats, engine_formats), args.min_samples)
+    de_rows = [] if sm_only else read_points(conn, de_where(de_formats), args.min_samples)
+    if not sm_rows or (not de_rows and not sm_only):
         sys.exit(
             f"no bucket reached {args.min_samples} samples "
             f"(sm: {len(sm_rows)}, de: {len(de_rows)})"
         )
     bandwidth_gibps = read_bandwidth_gibps(conn, args.min_h2d_bytes)
-    sm_advantage, buffer_count = read_sm_advantage(
-        conn, bandwidth_gibps, args.sm_advantage_percentile
-    )
+    notes = [f"SM formats {', '.join(sm_formats)}"]
+    if sm_only:
+        sm_advantage, buffer_count = 1.0, 0
+        notes.insert(0, "SM decompression only")
+    else:
+        sm_advantage, buffer_count = read_sm_advantage(
+            conn, bandwidth_gibps, sm_formats, de_formats
+        )
+        notes.append(f"engine formats {', '.join(de_formats)}")
+    if args.provenance:
+        notes.append(args.provenance)
 
-    path = args.output_dir / f"{profile}.cpp"
+    path = args.output_dir / f"calibration_tables_{profile}.cpp"
     path.write_text(
         render(
             profile,
@@ -439,16 +470,17 @@ def main() -> None:
                 run_info,
                 measured_samples,
                 args.min_bytes,
-                args.sm_advantage_percentile,
-                args.provenance,
+                ", ".join(notes),
             ),
             sm_rows,
             de_rows,
             bandwidth_gibps,
             sm_advantage,
+            sm_formats,
+            de_formats,
         )
     )
-    print(f"wrote {len(sm_rows)} SM and {len(de_rows)} DE points to {path}")
+    print(f"wrote {len(sm_rows)} SM and {len(de_rows)} engine points to {path}")
     print(f"bandwidth {bandwidth_gibps!r} GiB/s, SM advantage {sm_advantage!r}")
     print(f"the advantage ranks {buffer_count} buffers")
 

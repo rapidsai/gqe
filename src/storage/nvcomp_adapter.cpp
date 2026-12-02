@@ -17,6 +17,7 @@
 
 #include "nvcomp_adapter.hpp"
 
+#include <gqe/device_properties.hpp>
 #include <gqe/storage/compression.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
@@ -69,12 +70,14 @@ nvcompDecompressBackend_t to_nvcomp_decompress_backend(gqe::decompression_backen
 std::unique_ptr<nvcomp_manager_adapter> nvcomp_manager_adapter::create_manager(
   gqe::compression::configuration const& config,
   gqe::compression_format comp_format,
+  gqe::decompression_backend decompression_backend,
   nvcompType_t data_type,
   cuda::stream_ref stream,
   rmm::device_async_resource_ref mr)
 {
   std::unique_ptr<nvcomp::nvcompManagerBase> manager;
-  auto const decompress_backend = to_nvcomp_decompress_backend(config.decompress_backend);
+  auto const decompress_backend = to_nvcomp_decompress_backend(
+    gqe::compression::effective_decompression_backend(config, decompression_backend, comp_format));
 
   constexpr bool use_de_sort =
     false;  // This flag determines whether or not to sort the chunks before HW
@@ -289,7 +292,9 @@ std::vector<rmm::device_buffer> nvcomp_manager_adapter::compress_batch(
   };
   compression_manager_with_configs man_conf;
   bool compression_mr_is_host_accessible = memory_kind::is_cpu_accessible(memory_kind);
-  man_conf.compression_manager = create_manager(config, comp_format, data_type, stream, mr);
+  // Compression does not decode, so no backend is recorded yet.
+  man_conf.compression_manager =
+    create_manager(config, comp_format, gqe::decompression_backend::auto_, data_type, stream, mr);
   man_conf.compression_configs.reserve(num_buffers);
   std::vector<rmm::device_buffer> compressed_data_buffers;
 
@@ -494,11 +499,12 @@ std::vector<rmm::device_buffer> nvcomp_cpu_manager_adapter::compress_batch(
     }
   }
 
-  if (!compression_mr_is_host_accessible) {
-    // Synchronize the stream to ensure the data is copied before we launch CPU compression (which
-    // does not use CUDA stream).
-    stream.sync();
-  }
+  // CPU compression does not use the CUDA stream, so the stream must reach this point first:
+  //
+  // - The copies of device-only memory to the host must be complete.
+  // - A stream-ordered host buffer is usable only once the stream reaches its allocation, because
+  //   work queued earlier may still read a block freed in stream order.
+  stream.sync();
 
   size_t total_compressed_size = 0;
   std::vector<size_t> batch_compressed_sizes(num_buffers);

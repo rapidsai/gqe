@@ -18,7 +18,6 @@
 #pragma once
 
 #include <gqe/physical/relation.hpp>
-#include <gqe/types.hpp>
 
 #include <cudf/aggregation.hpp>
 #include <cudf/types.hpp>
@@ -47,8 +46,7 @@ namespace physical {
 class bounded_hash_aggregate_relation : public relation {
  public:
   /**
-   * @brief One aggregate value: the aggregation kind, its input column index, and the column's
-   * declared nullability.
+   * @brief One aggregate value: the aggregation kind and its input column index.
    */
   struct value_type {
     cudf::aggregation::Kind kind;  ///< The aggregation kind.
@@ -56,12 +54,6 @@ class bounded_hash_aggregate_relation : public relation {
     std::optional<cudf::size_type> value_index;  ///< Input column of the aggregated value,
                                                  ///< `std::nullopt` exactly for `COUNT_ALL`,
                                                  ///< which reads no column.
-
-    /**
-     * @brief Declared nullability of the value column (see `gqe::nullability`). `COUNT_ALL` has
-     * no column to declare, so it stays `nullable`.
-     */
-    nullability value_nullability;
   };
 
   /**

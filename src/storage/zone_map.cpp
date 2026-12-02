@@ -458,10 +458,8 @@ std::unique_ptr<cudf::table> compute_cudf_zone_map(const cudf::table_view& table
   const auto num_rows       = table.num_rows();
   const auto num_partitions = gqe::utility::divide_round_up(num_rows, partition_size);
   std::vector<cudf::size_type> offsets(num_partitions);
-  std::generate(offsets.begin(), offsets.end(), [&, n = 0]() mutable {
-    auto offset = n;
-    n += partition_size;
-    return offset;
+  std::generate(offsets.begin(), offsets.end(), [&, i = size_t{0}]() mutable {
+    return static_cast<cudf::size_type>(i++ * partition_size);
   });
   // Add end offset of the last row group. The documentation of cudf::segmented_reduce is a bit
   // unclear, but it implies that the last offset is exclusive. If there are 99 rows and 20 rows
@@ -541,7 +539,8 @@ std::vector<std::vector<cudf::size_type>> compute_null_counts(const cudf::table_
   offsets.reserve(2 * num_partitions);
   for (size_t i = 0; i < static_cast<decltype(i)>(num_partitions); ++i) {
     const cudf::size_type start_offset = i * partition_size;
-    const cudf::size_type end_offset   = std::min(start_offset + partition_size, num_rows);
+    const cudf::size_type end_offset =
+      start_offset + std::min(partition_size, num_rows - start_offset);
     offsets.push_back(start_offset);
     offsets.push_back(end_offset);
   }
@@ -698,7 +697,7 @@ std::vector<gqe::zone_map::partition> gqe::basic_zone_map<StorageHandle>::evalua
   auto const& null_counts = storage.null_counts();
   for (cudf::size_type i = 0; i < mask_array.length(); ++i) {
     cudf::size_type start  = i * storage.partition_size();
-    cudf::size_type end    = std::min(start + storage.partition_size(), storage.num_rows());
+    cudf::size_type end    = start + std::min(storage.partition_size(), storage.num_rows() - start);
     bool partition_matches = mask_array.Value(i);
     result.emplace_back(partition{
       .pruned      = !partition_matches,
@@ -712,6 +711,43 @@ std::vector<gqe::zone_map::partition> gqe::basic_zone_map<StorageHandle>::evalua
                 _zone_map_cache->num_rows(),
                 static_cast<double>(count) / static_cast<double>(_zone_map_cache->num_rows()));
   return result;
+}
+
+// TODO Consider computing _partitions in the constructor and storing it instead of _null_counts in
+// shared storage. Overhead would be about 16 bytes per partition, but it saves a process-local copy
+// of the _null_counts array.
+template <class StorageHandle>
+const std::vector<gqe::zone_map::partition>& gqe::basic_zone_map<StorageHandle>::partitions() const
+{
+  auto compute_all_partitions = []<class NullCounts>(const cudf::size_type num_rows,
+                                                     const cudf::size_type partition_size,
+                                                     const NullCounts& null_counts) {
+    const size_t num_partitions = gqe::utility::divide_round_up(num_rows, partition_size);
+    std::vector<gqe::zone_map::partition> partitions;
+    partitions.reserve(num_partitions);
+    for (size_t partition_idx = 0; partition_idx < num_partitions; ++partition_idx) {
+      const cudf::size_type start = partition_idx * partition_size;
+      const cudf::size_type end   = start + std::min(partition_size, num_rows - start);
+      const std::vector<cudf::size_type> partition_null_counts(null_counts[partition_idx].begin(),
+                                                               null_counts[partition_idx].end());
+      partitions.push_back(
+        {.pruned = false, .start = start, .end = end, .null_counts = partition_null_counts});
+    }
+    return partitions;
+  };
+
+  std::call_once(_partitions_flag, [this, &compute_all_partitions]() {
+    auto const& storage = _storage_handle.get();
+    _partitions =
+      compute_all_partitions(storage.num_rows(), storage.partition_size(), storage.null_counts());
+  });
+  return _partitions;
+}
+
+template <class StorageHandle>
+cudf::size_type gqe::basic_zone_map<StorageHandle>::partition_size() const
+{
+  return _storage_handle.get().partition_size();
 }
 
 template <class StorageHandle>

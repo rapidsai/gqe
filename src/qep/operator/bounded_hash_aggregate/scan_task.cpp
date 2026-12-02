@@ -50,7 +50,7 @@ namespace qep {
 
 namespace {
 
-namespace bha = bounded_hash_aggregate::detail;
+namespace bha = bounded_hash_aggregate_detail;
 
 // -----------------------------------------------------------------------------
 // Scan state and chunk construction

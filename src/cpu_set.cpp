@@ -19,12 +19,18 @@
 
 #include <sched.h>
 
+#include <algorithm>
 #include <bitset>
 #include <cassert>
 #include <climits>
 #include <cstring>
+#include <format>
+#include <iterator>
+#include <ranges>
 #include <sstream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 namespace gqe {
 
@@ -120,6 +126,24 @@ int cpu_set::back() const
     if (contains(i)) { return i; }
   }
   throw std::logic_error("Undefined behavior: cpu_set::back() called on empty set");
+}
+
+std::vector<int> cpu_set::ids() const
+{
+  std::vector<int> result;
+  std::ranges::copy_if(std::views::iota(0, max_count), std::back_inserter(result), [&](int cpu_id) {
+    return contains(cpu_id);
+  });
+  return result;
+}
+
+std::string cpu_set::to_list() const
+{
+  std::string list;
+  for (auto const cpu_id : ids()) {
+    list += std::format("{}{}", list.empty() ? "" : ",", cpu_id);
+  }
+  return list;
 }
 
 const unsigned long* cpu_set::bits() const noexcept

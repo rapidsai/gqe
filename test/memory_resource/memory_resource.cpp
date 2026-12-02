@@ -32,8 +32,6 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <rmm/aligned.hpp>
 #include <rmm/device_buffer.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
-#include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <unistd.h>  // sysconf
 
@@ -214,36 +212,3 @@ TEST(SharedNumaPoolResourceTest, ImportedPool)
 #else
 // TODO: Remove this compile-time guard once POSIX file-handle support is added.
 #endif
-// The plan executor reports a query's peak from a counter frame pushed when the query starts. This
-// pins the RMM semantics it relies on: the frame's peak excludes earlier allocations, and copies of
-// the adaptor, including a type-erased one, share the counters.
-TEST(QueryMemoryStatisticsTest, PushedFramePeakExcludesEarlierAllocations)
-{
-  using any_device_resource = cuda::mr::any_resource<cuda::mr::device_accessible>;
-  rmm::mr::statistics_resource_adaptor statistics{
-    any_device_resource{rmm::mr::cuda_memory_resource{}}};
-  any_device_resource mr{statistics};
-  auto const stream        = cudf::get_default_stream();
-  constexpr auto alignment = rmm::CUDA_ALLOCATION_ALIGNMENT;
-
-  void* retained = mr.allocate(stream, 1000, alignment);
-  statistics.push_counters();
-  EXPECT_EQ(statistics.get_bytes_counter().peak, 0);
-
-  void* first  = mr.allocate(stream, 4096, alignment);
-  void* second = mr.allocate(stream, 512, alignment);
-  mr.deallocate(stream, first, 4096, alignment);
-  void* third = mr.allocate(stream, 256, alignment);
-  EXPECT_EQ(statistics.get_bytes_counter().peak, 4096 + 512);
-
-  // Freeing an allocation that predates the frame does not lower the frame's peak.
-  mr.deallocate(stream, retained, 1000, alignment);
-  mr.deallocate(stream, second, 512, alignment);
-  mr.deallocate(stream, third, 256, alignment);
-  EXPECT_EQ(statistics.get_bytes_counter().peak, 4096 + 512);
-
-  // Popping folds the frame into the outer counters, which saw 1000 bytes before it.
-  statistics.pop_counters();
-  EXPECT_EQ(statistics.get_bytes_counter().value, 0);
-  EXPECT_EQ(statistics.get_bytes_counter().peak, 1000 + 4096 + 512);
-}

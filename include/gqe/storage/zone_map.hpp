@@ -349,6 +349,24 @@ class zone_map {
     const arrow::compute::Expression& partial_filter) const = 0;
 
   /**
+   * @brief Return all partitions of this zone map, none of them pruned.
+   *
+   * Each partition spans `partition_size` rows, except for the last one, which may be
+   * shorter. The result is computed on first use and cached. It is empty for a zone map
+   * built over zero rows.
+   */
+  [[nodiscard]] virtual const std::vector<partition>& partitions() const = 0;
+
+  /**
+   * @brief Return the number of rows per partition.
+   *
+   * This is the size the zone map was built with. The compressed-sliced columns of the same row
+   * group are sliced with the same size. The value is positive for a live zone map; it is 0 only
+   * after deallocate().
+   */
+  [[nodiscard]] virtual cudf::size_type partition_size() const = 0;
+
+  /**
    * @brief Serialize this zone map to `<zone_map_dir>/zone_map.bin`.
    *
    * Writes the partition size, row count, per-column/partition null counts, and the Arrow IPC
@@ -435,6 +453,10 @@ class basic_zone_map : public zone_map {
   [[nodiscard]] std::vector<partition> evaluate(
     const arrow::compute::Expression& partial_filter) const override;
 
+  [[nodiscard]] virtual const std::vector<partition>& partitions() const override;
+
+  [[nodiscard]] cudf::size_type partition_size() const override;
+
   void serialize_to_disk(std::filesystem::path const& zone_map_dir) const override;
 
   void deallocate(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
@@ -454,6 +476,10 @@ class basic_zone_map : public zone_map {
  private:
   /// Runtime Arrow RecordBatch reconstructed from persistent zone-map storage.
   std::shared_ptr<arrow::RecordBatch> _zone_map_cache;
+
+  /// Cache pre-computed unpruned partitions for the entire table.
+  mutable std::vector<partition> _partitions;
+  mutable std::once_flag _partitions_flag;
 };
 
 /**

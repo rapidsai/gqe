@@ -39,12 +39,12 @@
 #include <vector>
 
 /**
- * @brief Stub `qep::stateless_transform_task` for topological-order tests.
+ * @brief Stub `qep::optional_transform_task` for topological-order tests.
  *
  * The QEP test only inspects task identity and graph structure; the stub overrides the
  * pure-virtual `next` and `clone` to satisfy the abstract interface but never executes.
  */
-class stub_stateless_transform_task : public gqe::qep::stateless_transform_task {
+class stub_optional_transform_task : public gqe::qep::optional_transform_task {
  public:
   std::optional<gqe::qep::state_container> next(gqe::qep::state_container_view,
                                                 gqe::context_reference,
@@ -56,7 +56,7 @@ class stub_stateless_transform_task : public gqe::qep::stateless_transform_task 
 
   std::unique_ptr<gqe::qep::task> clone() const override
   {
-    return std::make_unique<stub_stateless_transform_task>();
+    return std::make_unique<stub_optional_transform_task>();
   }
 };
 
@@ -146,7 +146,7 @@ std::optional<std::vector<gqe::qep::task const*>> topo(gqe::qep::query_execution
 /** @brief One task, no edges: the sole node is the entire ordering. */
 TEST(SortTopologicallyTest, SingleTask)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
 
   gqe::qep::query_execution_plan_builder builder;
@@ -161,9 +161,9 @@ TEST(SortTopologicallyTest, SingleTask)
 /** @brief Linear chain `A → B → C`: each node must precede its successor. */
 TEST(SortTopologicallyTest, LinearChain)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
-  auto b      = std::make_unique<stub_stateless_transform_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
+  auto b      = std::make_unique<stub_optional_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
   auto* b_ptr = b.get();
   auto* c_ptr = c.get();
@@ -188,9 +188,9 @@ TEST(SortTopologicallyTest, LinearChain)
 /** @brief Fork `A → {B, C}`: `A` precedes both `B` and `C`. */
 TEST(SortTopologicallyTest, Fork)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
-  auto b      = std::make_unique<stub_stateless_transform_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
+  auto b      = std::make_unique<stub_optional_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
   auto* b_ptr = b.get();
   auto* c_ptr = c.get();
@@ -216,10 +216,10 @@ TEST(SortTopologicallyTest, Fork)
 /** @brief Diamond `A → {B, C} → D`: every node respects the join-style ordering. */
 TEST(SortTopologicallyTest, Diamond)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
-  auto b      = std::make_unique<stub_stateless_transform_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
-  auto d      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
+  auto b      = std::make_unique<stub_optional_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
+  auto d      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
   auto* b_ptr = b.get();
   auto* c_ptr = c.get();
@@ -254,10 +254,10 @@ TEST(SortTopologicallyTest, Diamond)
 /** @brief Bipartite `{A, B} → {C, D}`: every edge crosses the partition. */
 TEST(SortTopologicallyTest, Bipartite)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
-  auto b      = std::make_unique<stub_stateless_transform_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
-  auto d      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
+  auto b      = std::make_unique<stub_optional_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
+  auto d      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
   auto* b_ptr = b.get();
   auto* c_ptr = c.get();
@@ -292,10 +292,10 @@ TEST(SortTopologicallyTest, Bipartite)
 /** @brief Two independent chains `A → B` and `C → D` both appear in the output. */
 TEST(SortTopologicallyTest, DisconnectedComponents)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
-  auto b      = std::make_unique<stub_stateless_transform_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
-  auto d      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
+  auto b      = std::make_unique<stub_optional_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
+  auto d      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
   auto* b_ptr = b.get();
   auto* c_ptr = c.get();
@@ -326,10 +326,10 @@ TEST(SortTopologicallyTest, DisconnectedComponents)
  */
 TEST(SortTopologicallyTest, LifoOrdering)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
-  auto b      = std::make_unique<stub_stateless_transform_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
-  auto d      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
+  auto b      = std::make_unique<stub_optional_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
+  auto d      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
   auto* b_ptr = b.get();
   auto* c_ptr = c.get();
@@ -363,9 +363,9 @@ TEST(SortTopologicallyTest, LifoOrdering)
  */
 TEST(SortTopologicallyTest, CycleReturnsNullopt)
 {
-  auto r      = std::make_unique<stub_stateless_transform_task>();
-  auto a      = std::make_unique<stub_stateless_transform_task>();
-  auto b      = std::make_unique<stub_stateless_transform_task>();
+  auto r      = std::make_unique<stub_optional_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
+  auto b      = std::make_unique<stub_optional_transform_task>();
   auto* r_ptr = r.get();
   auto* a_ptr = a.get();
   auto* b_ptr = b.get();
@@ -390,7 +390,7 @@ TEST(SortTopologicallyTest, CycleReturnsNullopt)
 /** @brief One task lands in one pipeline with no neighbours. */
 TEST(PartitionIntoPipelinesTest, SingleTask)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
 
   gqe::qep::query_execution_plan_builder builder;
@@ -408,9 +408,9 @@ TEST(PartitionIntoPipelinesTest, SingleTask)
 /** @brief `A → B → C` with no fold: streaming-connected, single pipeline. */
 TEST(PartitionIntoPipelinesTest, StreamingChainIsOnePipeline)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
-  auto b      = std::make_unique<stub_stateless_transform_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
+  auto b      = std::make_unique<stub_optional_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
   auto* b_ptr = b.get();
   auto* c_ptr = c.get();
@@ -439,9 +439,9 @@ TEST(PartitionIntoPipelinesTest, StreamingChainIsOnePipeline)
  */
 TEST(PartitionIntoPipelinesTest, FoldBreaksTheChain)
 {
-  auto r      = std::make_unique<stub_stateless_transform_task>();
+  auto r      = std::make_unique<stub_optional_transform_task>();
   auto f      = std::make_unique<stub_fold_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
   auto* r_ptr = r.get();
   auto* f_ptr = f.get();
   auto* c_ptr = c.get();
@@ -472,10 +472,10 @@ TEST(PartitionIntoPipelinesTest, FoldBreaksTheChain)
 /** @brief `R → F1 → F2 → T`: two folds in a row split into three pipelines. */
 TEST(PartitionIntoPipelinesTest, BackToBackFolds)
 {
-  auto r       = std::make_unique<stub_stateless_transform_task>();
+  auto r       = std::make_unique<stub_optional_transform_task>();
   auto f1      = std::make_unique<stub_fold_task>();
   auto f2      = std::make_unique<stub_fold_task>();
-  auto t       = std::make_unique<stub_stateless_transform_task>();
+  auto t       = std::make_unique<stub_optional_transform_task>();
   auto* r_ptr  = r.get();
   auto* f1_ptr = f1.get();
   auto* f2_ptr = f2.get();
@@ -520,10 +520,10 @@ TEST(PartitionIntoPipelinesTest, CanonicalPipelineIdsIgnoreTaskInsertionOrder)
   };
 
   auto make_plan = [](bool reverse_insertion_order) {
-    auto upstream_source     = std::make_unique<stub_stateless_transform_task>();
+    auto upstream_source     = std::make_unique<stub_optional_transform_task>();
     auto upstream_breaker    = std::make_unique<stub_fold_task>();
     auto middle_breaker      = std::make_unique<stub_fold_task>();
-    auto downstream          = std::make_unique<stub_stateless_transform_task>();
+    auto downstream          = std::make_unique<stub_optional_transform_task>();
     auto* upstream_source_p  = upstream_source.get();
     auto* upstream_breaker_p = upstream_breaker.get();
     auto* middle_breaker_p   = middle_breaker.get();
@@ -615,10 +615,10 @@ TEST(PartitionIntoPipelinesTest, CanonicalPipelineIdsIgnoreTaskInsertionOrder)
  */
 TEST(PartitionIntoPipelinesTest, TwoInputsIntoFold)
 {
-  auto l      = std::make_unique<stub_stateless_transform_task>();
-  auto r      = std::make_unique<stub_stateless_transform_task>();
+  auto l      = std::make_unique<stub_optional_transform_task>();
+  auto r      = std::make_unique<stub_optional_transform_task>();
   auto f      = std::make_unique<stub_fold_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
   auto* l_ptr = l.get();
   auto* r_ptr = r.get();
   auto* f_ptr = f.get();
@@ -650,9 +650,9 @@ TEST(PartitionIntoPipelinesTest, TwoInputsIntoFold)
  */
 TEST(PartitionIntoPipelinesTest, HashJoinPipeline)
 {
-  auto b       = std::make_unique<stub_stateless_transform_task>();
+  auto b       = std::make_unique<stub_optional_transform_task>();
   auto bf      = std::make_unique<stub_fold_task>();
-  auto p_in    = std::make_unique<stub_stateless_transform_task>();
+  auto p_in    = std::make_unique<stub_optional_transform_task>();
   auto s       = std::make_unique<stub_stateful_transform_task>();
   auto* b_ptr  = b.get();
   auto* bf_ptr = bf.get();
@@ -690,10 +690,10 @@ TEST(PartitionIntoPipelinesTest, HashJoinPipeline)
  */
 TEST(PartitionIntoPipelinesTest, FoldWithBypassingStreamingPathThrows)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
   auto f      = std::make_unique<stub_fold_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
-  auto d      = std::make_unique<stub_stateless_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
+  auto d      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
   auto* f_ptr = f.get();
   auto* c_ptr = c.get();
@@ -727,12 +727,12 @@ TEST(PartitionIntoPipelinesTest, FoldWithBypassingStreamingPathThrows)
  */
 TEST(PartitionIntoPipelinesTest, ChainedFoldBypassThrows)
 {
-  auto a       = std::make_unique<stub_stateless_transform_task>();
+  auto a       = std::make_unique<stub_optional_transform_task>();
   auto f1      = std::make_unique<stub_fold_task>();
-  auto s       = std::make_unique<stub_stateless_transform_task>();
+  auto s       = std::make_unique<stub_optional_transform_task>();
   auto f2      = std::make_unique<stub_fold_task>();
-  auto t       = std::make_unique<stub_stateless_transform_task>();
-  auto b       = std::make_unique<stub_stateless_transform_task>();
+  auto t       = std::make_unique<stub_optional_transform_task>();
+  auto b       = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr  = a.get();
   auto* f1_ptr = f1.get();
   auto* s_ptr  = s.get();
@@ -770,10 +770,10 @@ TEST(PartitionIntoPipelinesTest, ChainedFoldBypassThrows)
 /** @brief Diamond `A → {B, C} → D`: only `D` is a QEP-wide terminal. */
 TEST(QepTerminalsTest, WholeQepTerminals)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
-  auto b      = std::make_unique<stub_stateless_transform_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
-  auto d      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
+  auto b      = std::make_unique<stub_optional_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
+  auto d      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
   auto* b_ptr = b.get();
   auto* c_ptr = c.get();
@@ -802,9 +802,9 @@ TEST(QepTerminalsTest, WholeQepTerminals)
  */
 TEST(QepTerminalsTest, PipelineTerminals)
 {
-  auto r      = std::make_unique<stub_stateless_transform_task>();
+  auto r      = std::make_unique<stub_optional_transform_task>();
   auto f      = std::make_unique<stub_fold_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
   auto* r_ptr = r.get();
   auto* f_ptr = f.get();
   auto* c_ptr = c.get();
@@ -836,9 +836,9 @@ TEST(QepTerminalsTest, PipelineTerminals)
  */
 TEST(QepTerminalsTest, MixedSuccessorsIsTerminal)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
-  auto b      = std::make_unique<stub_stateless_transform_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
+  auto b      = std::make_unique<stub_optional_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
   auto* b_ptr = b.get();
   auto* c_ptr = c.get();
@@ -865,9 +865,9 @@ TEST(QepTerminalsTest, MixedSuccessorsIsTerminal)
  */
 TEST(QepTerminalsTest, PreservesInputOrder)
 {
-  auto a      = std::make_unique<stub_stateless_transform_task>();
-  auto b      = std::make_unique<stub_stateless_transform_task>();
-  auto c      = std::make_unique<stub_stateless_transform_task>();
+  auto a      = std::make_unique<stub_optional_transform_task>();
+  auto b      = std::make_unique<stub_optional_transform_task>();
+  auto c      = std::make_unique<stub_optional_transform_task>();
   auto* a_ptr = a.get();
   auto* b_ptr = b.get();
   auto* c_ptr = c.get();

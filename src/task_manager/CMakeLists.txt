@@ -20,6 +20,11 @@ target_include_directories(gqe_task_manager BEFORE
 
 target_link_libraries(gqe_task_manager PRIVATE ${ARROW_FLIGHT_SQL_LIBS})
 
+if(GQE_ENABLE_FAULT_INJECTION)
+  target_compile_definitions(gqe_task_manager
+                             PRIVATE GQE_ENABLE_FAULT_INJECTION)
+endif()
+
 # Sibling-lib-dir INSTALL_RPATH. $ORIGIN/../${CMAKE_INSTALL_LIBDIR} resolves
 # arrow/nvcomp/etc. installed to the same LIBDIR.
 set_target_properties(

@@ -25,6 +25,7 @@
 #include <gqe/qep/state.hpp>
 #include <gqe/query_context.hpp>
 #include <gqe/storage/in_memory.hpp>
+#include <gqe/storage/pruning.hpp>
 #include <gqe/storage/zone_map.hpp>
 #include <gqe/utility/cuda.hpp>
 #include <gqe/utility/error.hpp>
@@ -162,11 +163,10 @@ qep::state_container oneshot_in_memory_read_task::initialize(
                           : std::optional<arrow::compute::Expression>{};
 
   auto pruning_results =
-    detail::evaluate_in_memory_pruning(_row_groups,
-                                       _column_indexes,
-                                       partial_filter,
-                                       ctx_ref._query_context->parameters.use_partition_pruning,
-                                       ctx_ref._query_context->parameters.zone_map_partition_size);
+    detail::prune_row_groups(_row_groups,
+                             partial_filter,
+                             _column_indexes,
+                             ctx_ref._query_context->parameters.use_partition_pruning);
 
   auto private_state = std::make_unique<oneshot_in_memory_iterator_private>();
   if (_column_indexes.empty()) {

@@ -21,7 +21,7 @@
 // samples per point), nvCOMP 5.3.0.16, gqe 9f79dce1, gqe-bench 768bd7a; do not edit. Throughputs
 // and the bandwidth are in GiB/s.
 
-#include "tables.hpp"
+#include "calibration_tables.hpp"
 
 #include <array>
 

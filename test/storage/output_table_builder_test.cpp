@@ -104,8 +104,8 @@ class OutputTableBuilderTest : public gqe::test::BaseFixtureWithParam<bool> {
     for (auto const& row_group : _row_groups) {
       row_groups.push_back(row_group.get());
     }
-    return gqe::storage::detail::evaluate_in_memory_pruning(
-      row_groups, column_indexes, std::nullopt, false, 0);
+    return gqe::storage::detail::prune_row_groups(
+      row_groups, std::nullopt, column_indexes, /*use_partition_pruning=*/false);
   }
 
   std::vector<std::unique_ptr<cudf::column>> _expected_int_columns;

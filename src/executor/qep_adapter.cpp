@@ -283,15 +283,15 @@ struct shared_stateful_transform_accumulator : public qep::task_private_state {
 
 }  // namespace detail
 
-stateless_transform_adapter_task::stateless_transform_adapter_task(
+optional_transform_adapter_task::optional_transform_adapter_task(
   context_reference ctx_ref,
   int32_t task_id,
   int32_t stage_id,
   std::vector<std::shared_ptr<task>> dependencies,
-  std::unique_ptr<qep::stateless_transform_task> qep_task)
+  std::unique_ptr<qep::optional_transform_task> qep_task)
   : task(ctx_ref, task_id, stage_id, std::move(dependencies), {}), _qep_task(std::move(qep_task))
 {
-  GQE_EXPECTS(_qep_task != nullptr, "stateless_transform_adapter_task: qep_task must not be null");
+  GQE_EXPECTS(_qep_task != nullptr, "optional_transform_adapter_task: qep_task must not be null");
 
   // Account for this adapter as one same-stage successor of each cancellable dependency, so a
   // dependency shared by several successors is only cancelled by the last release.
@@ -299,21 +299,21 @@ stateless_transform_adapter_task::stateless_transform_adapter_task(
   register_successor_with_same_stage_tasks(this->subqueries(), this->stage_id());
 }
 
-void stateless_transform_adapter_task::execute()
+void optional_transform_adapter_task::execute()
 {
   prepare_dependencies();
-  utility::nvtx_scoped_range range{"stateless_transform_adapter_task"};
+  utility::nvtx_scoped_range range{"optional_transform_adapter_task"};
 
   // Use this worker's cuDF default stream for every operation performed by this adapter.
   auto const stream_handle                = gqe::query_stream::default_stream();
   rmm::device_async_resource_ref const mr = cudf::get_current_device_resource_ref();
 
   auto const deps = dependencies();
-  GQE_EXPECTS(!deps.empty(), "stateless_transform_adapter_task: expected at least one predecessor");
+  GQE_EXPECTS(!deps.empty(), "optional_transform_adapter_task: expected at least one predecessor");
 
   std::optional<qep::state_container> result;
   {
-    // `stateless_transform_task::next` is N-ary over its pipelined inputs: horizontally concatenate
+    // `optional_transform_task::next` is N-ary over its pipelined inputs: horizontally concatenate
     // every predecessor's qep_state container into one `next` input, preserving dependency order.
     // A disengaged input means every predecessor early-exited, so the wrapped `next` is skipped
     // and the exit passes on.
@@ -322,7 +322,7 @@ void stateless_transform_adapter_task::execute()
     // A column the result keeps alive holds its own ref via the result container; one the operator
     // did not carry forward loses its ref here, then its last ref when `remove_dependencies()`
     // runs below.
-    auto next_input = concatenate_pipelined_results(deps, "stateless_transform_adapter_task");
+    auto next_input = concatenate_pipelined_results(deps, "optional_transform_adapter_task");
     if (next_input.has_value()) {
       result = _qep_task->next(
         qep::state_container_view(*next_input), get_context_reference(), stream_handle, mr);
@@ -340,7 +340,7 @@ void stateless_transform_adapter_task::execute()
               stream_handle.ref());
 }
 
-void stateless_transform_adapter_task::cancel()
+void optional_transform_adapter_task::cancel()
 {
   if (qep_state_result().has_value()) { return; }
   auto const stream_handle = gqe::query_stream::default_stream();

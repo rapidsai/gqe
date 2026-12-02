@@ -19,16 +19,11 @@
 
 #include <gtest/gtest.h>
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
 #include <signal.h>
 #include <spawn.h>
-#include <sys/socket.h>
-#include <unistd.h>
 
 #include <chrono>
 #include <stdexcept>
-#include <string>
 
 extern char** environ;
 
@@ -51,24 +46,6 @@ pid_t spawn_sleeper(int seconds)
   int err = posix_spawn(&pid, "/bin/sleep", nullptr, nullptr, argv, environ);
   if (err != 0) { throw std::runtime_error("posix_spawn failed"); }
   return pid;
-}
-
-/// A TCP port that was free a moment ago, so that no task manager answers on it.
-int unused_port()
-{
-  int const fd = socket(AF_INET, SOCK_STREAM, 0);
-  if (fd < 0) { throw std::runtime_error("socket failed"); }
-  sockaddr_in address{};
-  address.sin_family      = AF_INET;
-  address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-  socklen_t length        = sizeof(address);
-  if (bind(fd, reinterpret_cast<sockaddr*>(&address), length) != 0 ||
-      getsockname(fd, reinterpret_cast<sockaddr*>(&address), &length) != 0) {
-    close(fd);
-    throw std::runtime_error("Could not find an unused port");
-  }
-  close(fd);
-  return ntohs(address.sin_port);
 }
 
 TEST(ProcessGroupTest, EmptyGroupIsValid)
@@ -239,24 +216,6 @@ TEST(ProcessGroupTest, MoveTransfersOwnership)
   int status;
   EXPECT_EQ(waitpid(pid, &status, WNOHANG), -1);
   EXPECT_EQ(errno, ECHILD);
-}
-
-// A task manager that has exited never answers its health check. The start must fail when the exit
-// is noticed, not after every poll of the health check has run out, which takes about 30 s per
-// rank.
-TEST(SpawnTaskManagersTest, FailsAtOnceWhenATaskManagerExitsDuringStartup)
-{
-  auto const start = std::chrono::steady_clock::now();
-  try {
-    [[maybe_unused]] auto const spawned =
-      spawn_task_managers("/bin/false", unused_port(), 1, "127.0.0.1:1");
-    FAIL() << "The start succeeded although the task manager exited";
-  } catch (std::runtime_error const& error) {
-    std::string const message = error.what();
-    EXPECT_NE(message.find("rank 0"), std::string::npos) << message;
-    EXPECT_NE(message.find("exited with status 1"), std::string::npos) << message;
-  }
-  EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(10));
 }
 
 }  // namespace

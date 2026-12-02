@@ -17,12 +17,11 @@
 
 #include <gqe/optimizer/decode_throughput.hpp>
 
-#include "calibration/tables.hpp"
+#include "calibration_tables.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
-#include <format>
 #include <ranges>
 #include <stdexcept>
 #include <string>
@@ -31,10 +30,8 @@ namespace gqe::optimizer {
 
 namespace {
 
-/**
- * @brief Throughput of the (type, format) point of @p points nearest to @p compression_ratio, or 0
- * if there is none. Ties go to the first point.
- */
+/// Throughput of the (type, format) point of @p points nearest to @p compression_ratio, or 0 if
+/// there is none. Ties go to the first point.
 double nearest_point_throughput_gibps(std::span<throughput_point const> points,
                                       nvcompType_t data_type,
                                       gqe::compression_format format,
@@ -46,16 +43,19 @@ double nearest_point_throughput_gibps(std::span<throughput_point const> points,
   auto const nearest = std::ranges::min_element(curve, {}, [&](throughput_point const& point) {
     return std::abs(point.compression_ratio - compression_ratio);
   });
-  return nearest == curve.end() ? 0.0 : nearest->throughput_gibps;
+  return nearest == curve.end() ? 0.0 : nearest->throughput_gibps_p50;
 }
 
 }  // namespace
 
 std::span<calibration_profile const> calibration_profiles()
 {
-  static std::array<calibration_profile, 3> const profiles{calibration_tables::gb200_profile(),
-                                                           calibration_tables::gb300_profile(),
-                                                           calibration_tables::b200_profile()};
+  static std::array<calibration_profile, 5> const profiles{
+    calibration_tables::gb200_profile(),
+    calibration_tables::gb200_devkit_profile(),
+    calibration_tables::gb300_profile(),
+    calibration_tables::b200_profile(),
+    calibration_tables::rtx6000_profile()};
   return profiles;
 }
 
@@ -65,10 +65,10 @@ calibration_profile const& profile_by_name(std::span<calibration_profile const> 
   std::string known;
   for (auto const& profile : profiles) {
     if (profile.name == name) { return profile; }
-    known += std::format("{}'{}'", known.empty() ? "" : ", ", profile.name);
+    known += (known.empty() ? "'" : ", '") + std::string{profile.name} + "'";
   }
-  throw std::invalid_argument(
-    std::format("No calibration profile is named '{}'. The profiles are {}.", name, known));
+  throw std::invalid_argument("No calibration profile is named '" + std::string{name} +
+                              "'. The profiles are " + known + ".");
 }
 
 calibration_profile const& profile_by_name(std::string_view name)

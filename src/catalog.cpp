@@ -31,6 +31,7 @@
 
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 
 #include <filesystem>
 #include <format>
@@ -446,12 +447,15 @@ void catalog::deserialize_table(std::string const& table_name,
   GQE_LOG_TRACE("catalog::deserialize_table: table='{}' path='{}' -> deserialize_table_from_disk",
                 table_name,
                 serialized_data_path);
-  in_memory_table->deserialize_table_from_disk(serialized_data_path,
-                                               table_name,
-                                               _task_manager_context->get_optimization_parameters(),
-                                               mr,
-                                               stream,
-                                               entry.statistics.get());
+  in_memory_table->deserialize_table_from_disk(
+    serialized_data_path,
+    table_name,
+    _task_manager_context->get_optimization_parameters(),
+    mr,
+    rmm::mr::get_current_device_resource_ref(),
+    _task_manager_context->get_host_compute_memory_resource(),
+    stream,
+    entry.statistics.get());
 }
 
 storage::descriptor catalog::storage_descriptor(std::string const& table_name) const

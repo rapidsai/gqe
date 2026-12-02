@@ -24,10 +24,7 @@ message FixedWidthCompressionStatistics {
   uint64 num_compressed_row_groups = 1;
   int64 compressed_size = 2;
   int64 uncompressed_size = 3;
-  int64 primary_compressed_size = 4;
-  int64 secondary_compressed_size = 5;
-  uint64 num_primary_compressed_row_groups = 6;
-  uint64 num_secondary_compressed_row_groups = 7;
+  reserved 4, 5, 6, 7;  // Removed fields, do not reuse.
 }
 
 // Mirrors gqe::string_compression_statistics.
@@ -50,10 +47,31 @@ message ColumnStatistics {
   ColumnCompressionStatistics compression_stats = 2;
 }
 
+// Mirrors gqe::compression_candidate_statistics.
+message CompressionCandidateStatistics {
+  int32 format = 1;  // gqe::compression_format
+  int64 compressed_size = 2;
+  int32 backend = 3;  // gqe::decompression_backend
+}
+
+// Mirrors gqe::compression_unit_statistics.
+message CompressionUnitStatistics {
+  uint64 column_id = 1;
+  int32 part = 2;  // gqe::column_part
+  uint64 row_group = 3;
+  int32 element_type = 4;  // cudf::type_id
+  int32 format = 5;  // gqe::compression_format
+  optional int32 backend = 6;  // gqe::decompression_backend, unset when stored uncompressed
+  int64 uncompressed_size = 7;
+  int64 compressed_size = 8;
+  repeated CompressionCandidateStatistics candidates = 9;
+}
+
 // Mirrors gqe::table_statistics.
 message TableStatistics {
   int64 num_rows = 1;
   uint64 num_row_groups = 2;
   uint64 num_columns = 3;
   repeated ColumnStatistics column_stats = 4;
+  repeated CompressionUnitStatistics unit_stats = 5;
 }

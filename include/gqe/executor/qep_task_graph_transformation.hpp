@@ -97,9 +97,6 @@ namespace gqe {
  * @param[in] normalized The normalized QEP and its executor-neutral graph metadata.
  *
  * @return The constructed task graph.
- * @throws std::invalid_argument If the query context's `source_reader` is deferred. The adapters
- *   concatenate each split's chunks as cuDF tables, so they can't take references or deferred
- *   columns.
  */
 [[nodiscard]] std::unique_ptr<task_graph> qep_task_graph_transform(
   context_reference ctx_ref, qep::pipeline_normalization_result const& normalized);

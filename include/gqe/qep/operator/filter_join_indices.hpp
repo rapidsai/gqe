@@ -86,7 +86,7 @@ struct mixed_join_candidate_layout {
  * per side and reject multiple-source input. A zero-row plain table with the candidate schema is
  * also accepted for inner joins.
  */
-class filter_join_indices_task : public stateless_transform_task {
+class filter_join_indices_task : public optional_transform_task {
  public:
   /**
    * @brief Construct a residual candidate filter.
@@ -109,7 +109,7 @@ class filter_join_indices_task : public stateless_transform_task {
                            std::vector<cudf::data_type> candidate_data_types,
                            std::vector<cudf::data_type> output_data_types);
 
-  /** @copydoc stateless_transform_task::next */
+  /** @copydoc optional_transform_task::next */
   [[nodiscard]] std::optional<state_container> next(
     state_container_view inputs,
     context_reference ctx_ref,

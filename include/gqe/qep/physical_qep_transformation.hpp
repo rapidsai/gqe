@@ -88,14 +88,10 @@ struct physical_qep_transformation_result {
  * @param[in] physical_plan Identified physical plan. Every lowered relation must have a node ID,
  *   and the relation graph must remain alive until pipeline normalization of the result completes.
  * @param[in] table_provider Resolves table-name references in the physical plan to
- *   `storage::table` instances. With deferred in-memory reads, it must outlive the returned tasks
- *   and every emitted deferred state. Otherwise, it must outlive the call.
+ *   `storage::table` instances. Must outlive the call.
  * @param[in] parameters Runtime optimization gates that constrain eligible physical-plan
  *   optimizations. `join_use_unique_keys` selects task implementations during lowering.
- *   `source_reader` independently selects one-shot, chunked, or deferred storage reads. Deferred
- *   reads lower to a reference iterator followed by a resolver. Changing parameters during
- *   execution does not change the selected tasks. Backend compatibility is enforced when
- *   configuring execution rather than during this lowering pass.
+ *   Changing it during execution does not change the selected tasks.
  *
  * @throws std::invalid_argument If relation metadata is invalid.
  * @throws std::logic_error If the plan contains an unsupported relation, violates an optimizer

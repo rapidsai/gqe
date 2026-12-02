@@ -19,7 +19,7 @@
 
 namespace gqe {
 namespace qep {
-namespace bounded_hash_aggregate::detail {
+namespace bounded_hash_aggregate_detail {
 
 #define GQE_BHA_INSTANTIATE_SCAN(Key, Value)                                                      \
   template std::unique_ptr<keyed_accumulator_storage> make_map_storage<Key, Value>(               \
@@ -49,6 +49,6 @@ GQE_BHA_SCAN_INSTANTIATIONS(GQE_BHA_INSTANTIATE_SCAN, int64_t)
 
 #undef GQE_BHA_INSTANTIATE_SCAN
 
-}  // namespace bounded_hash_aggregate::detail
+}  // namespace bounded_hash_aggregate_detail
 }  // namespace qep
 }  // namespace gqe

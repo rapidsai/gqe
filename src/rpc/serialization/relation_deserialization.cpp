@@ -299,11 +299,10 @@ class plan_deserializer {
         std::vector<physical::bounded_hash_aggregate_relation::value_type> values;
         values.reserve(msg.values_size());
         for (auto const& value : msg.values()) {
-          values.emplace_back(
-            static_cast<cudf::aggregation::Kind>(value.aggregation_kind()),
-            value.has_value_index() ? std::optional<cudf::size_type>{value.value_index()}
-                                    : std::nullopt,
-            value.value_not_null() ? nullability::not_null : nullability::nullable);
+          values.emplace_back(static_cast<cudf::aggregation::Kind>(value.aggregation_kind()),
+                              value.has_value_index()
+                                ? std::optional<cudf::size_type>{value.value_index()}
+                                : std::nullopt);
         }
 
         auto const desired_load_factor = msg.has_desired_load_factor()

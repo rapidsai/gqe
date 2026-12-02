@@ -275,6 +275,15 @@ class column_base {
    * @brief Return the column compression statistics.
    */
   [[nodiscard]] virtual column_compression_statistics get_compression_stats() const = 0;
+
+  /**
+   * @brief Return the compression units of the column, one per stored part.
+   *
+   * @details The column, the row group and the candidates of a unit are left empty, because the
+   * column does not know them. A column stored contiguously reports its parts as uncompressed
+   * units, without the null mask, as its compression statistics do. An empty part has no unit.
+   */
+  [[nodiscard]] virtual std::vector<compression_unit_statistics> get_unit_stats() const = 0;
 };
 
 // clang-format off
@@ -346,6 +355,11 @@ class basic_contiguous_column : public contiguous_column_interface {
    * @copydoc gqe::storage::column_base::get_compression_stats()
    */
   [[nodiscard]] column_compression_statistics get_compression_stats() const override;
+
+  /**
+   * @copydoc gqe::storage::column_base::get_unit_stats()
+   */
+  [[nodiscard]] std::vector<compression_unit_statistics> get_unit_stats() const override;
 
   /**
    * @brief Return a cuDF compatible column view.
@@ -427,10 +441,15 @@ class compressed_sliced_buffer_view {
  public:
   compressed_sliced_buffer_view() = default;
 
-  compressed_sliced_buffer_view(cudf::data_type element_type,
-                                std::span<gqe::storage::buffer const> buffers,
-                                gqe::compression_format compression_format)
-    : _element_type(element_type), _buffers(buffers), _compression_format(compression_format)
+  compressed_sliced_buffer_view(
+    cudf::data_type element_type,
+    std::span<gqe::storage::buffer const> buffers,
+    gqe::compression_format compression_format,
+    gqe::decompression_backend decompression_backend = gqe::decompression_backend::auto_)
+    : _element_type(element_type),
+      _buffers(buffers),
+      _compression_format(compression_format),
+      _decompression_backend(decompression_backend)
   {
   }
 
@@ -443,6 +462,9 @@ class compressed_sliced_buffer_view {
    * @brief Return the compression format used by the referenced partition buffer.
    */
   [[nodiscard]] gqe::compression_format compression_format() const;
+
+  /// The backend automatic selection chose the buffer's format for, `auto_` when none was chosen.
+  [[nodiscard]] gqe::decompression_backend decompression_backend() const;
 
   /**
    * @brief Return the element type represented by the referenced partition buffer.
@@ -460,6 +482,7 @@ class compressed_sliced_buffer_view {
   cudf::data_type _element_type{cudf::data_type(cudf::type_id::EMPTY)};
   std::span<gqe::storage::buffer const> _buffers{};
   gqe::compression_format _compression_format{gqe::compression_format::none};
+  gqe::decompression_backend _decompression_backend{gqe::decompression_backend::auto_};
 };
 
 /**
@@ -482,13 +505,43 @@ class compressed_sliced_column_storage {
 
   using buffer_view = compressed_sliced_buffer_view;
 
-  compressed_sliced_column_storage(cudf::column&& cudf_column,
+  /**
+   * @brief Compress @p cudf_column into partitioned storage.
+   *
+   * The constructor only reads @p cudf_column. Of a sliced view, only the null mask is copied, into
+   * @p compute_mr, because it does not start at a partition boundary.
+   *
+   * # Memory
+   *
+   * - @p storage_mr holds only the stored partitions. It is the table's resource.
+   * - @p compute_mr holds the scratch of a GPU pass.
+   * - @p host_compute_mr holds the scratch of a CPU pass, which needs host pointers.
+   *
+   * No scratch comes from @p storage_mr. Scratch freed between stored buffers would fragment the
+   * table's memory, such as a shared segment.
+   *
+   * # Stream ordering
+   *
+   * - Scratch is allocated, copied, and freed on @p stream.
+   * - The copy of scratch into @p storage_mr may still be queued when the scratch is freed.
+   * - @p compute_mr and @p host_compute_mr must therefore free in stream order.
+   * - The CPU compressor synchronizes @p stream before it touches host scratch. A stream-ordered
+   *   block is usable on the host only from then on.
+   *
+   * @param[in] storage_mr Memory resource for the stored partitions.
+   * @param[in] compute_mr Device memory resource for the scratch of a GPU pass.
+   * @param[in] host_compute_mr Host memory resource for the scratch of a CPU pass.
+   * @param[in,out] units The plan and the candidates of the column's units, if any.
+   */
+  compressed_sliced_column_storage(cudf::column_view cudf_column,
                                    int partition_size,
-                                   memory_kind::type memory_kind,
                                    gqe::compression::configuration compression_config,
                                    cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr,
-                                   allocator_type const& alloc);
+                                   rmm::device_async_resource_ref storage_mr,
+                                   rmm::device_async_resource_ref compute_mr,
+                                   rmm::device_async_resource_ref host_compute_mr,
+                                   allocator_type const& alloc,
+                                   gqe::compression::column_units* units = nullptr);
 
   ~compressed_sliced_column_storage() = default;
 
@@ -531,6 +584,11 @@ class compressed_sliced_column_storage {
   [[nodiscard]] column_compression_statistics get_compression_stats() const;
 
   /**
+   * @copydoc gqe::storage::column_base::get_unit_stats()
+   */
+  [[nodiscard]] std::vector<compression_unit_statistics> get_unit_stats() const;
+
+  /**
    * @brief Return a non-owning view of the partitioned data buffer.
    */
   [[nodiscard]] buffer_view data_buffer_view() const
@@ -538,7 +596,8 @@ class compressed_sliced_column_storage {
     return buffer_view(_data_buffer.element_type,
                        std::span<gqe::storage::buffer const>{_data_buffer.buffers.data(),
                                                              _data_buffer.buffers.size()},
-                       _data_buffer.compression_format);
+                       _data_buffer.compression_format,
+                       _data_buffer.decompression_backend);
   }
 
   /**
@@ -594,8 +653,7 @@ class compressed_sliced_column_storage {
     cudf::data_type element_type{cudf::data_type(cudf::type_id::EMPTY)};
     vector_type<gqe::storage::buffer> buffers;
     gqe::compression_format compression_format{gqe::compression_format::none};
-    size_t primary_compressed_size{0};
-    size_t secondary_compressed_size{0};
+    gqe::decompression_backend decompression_backend{gqe::decompression_backend::auto_};
     size_t uncompressed_size{0};
     size_t compressed_size{0};
   };
@@ -611,36 +669,43 @@ class compressed_sliced_column_storage {
 
   // Fills the scalar members from a column but does not compress. The caller runs compress()
   // afterward.
-  compressed_sliced_column_storage(const cudf::column& cudf_column,
+  compressed_sliced_column_storage(cudf::column_view cudf_column,
                                    int partition_size,
                                    gqe::compression::configuration compression_config,
                                    allocator_type const& alloc);
 
-  void compress(cudf::column&& cudf_column,
-                memory_kind::type memory_kind,
+  void compress(cudf::column_view cudf_column,
                 cuda::stream_ref stream,
-                rmm::device_async_resource_ref mr);
+                rmm::device_async_resource_ref storage_mr,
+                rmm::device_async_resource_ref compute_mr,
+                rmm::device_async_resource_ref host_compute_mr,
+                gqe::compression::column_units* units);
 
   /**
    * @brief Compress one buffer in the column (i.e. data or null mask)
    *
-   * @param[in] input The input buffer to compress
+   * @param[in] input The input buffer to compress, which starts at a partition boundary
    * @param[out] output The compressed buffer
    * @param[in] num_rows The number of rows in the column
    * @param[in] num_partitions The number of partitions in the column
-   * @param[in] is_null_mask Whether the column is a null mask
-   * @param[in] memory_kind Memory kind used for the compressed output buffers.
+   * @param[in] part The part of the column @p input holds: values or null mask
    * @param[in] stream The CUDA stream to use
-   * @param[in] mr The memory resource to use
+   * @param[in] storage_mr Memory resource the stored partitions are allocated from.
+   * @param[in] compute_mr Device memory resource for the staged input partitions and the candidate
+   *            outputs. Only the winner is copied into @p storage_mr.
+   * @param[in] host_compute_mr Host memory resource for the scratch of a CPU pass.
+   * @param[in,out] units The plan and the candidates of the column's units, if any.
    */
-  void do_compress(rmm::device_buffer const* input,
+  void do_compress(void const* input,
                    buffer_storage& output,
                    size_t num_rows,
                    size_t num_partitions,
-                   bool is_null_mask,
-                   memory_kind::type memory_kind,
+                   gqe::column_part part,
                    cuda::stream_ref stream,
-                   rmm::device_async_resource_ref mr);
+                   rmm::device_async_resource_ref storage_mr,
+                   rmm::device_async_resource_ref compute_mr,
+                   rmm::device_async_resource_ref host_compute_mr,
+                   gqe::compression::column_units* units);
 
   /**
    * @brief Shared serialization implementation for fixed-width and string columns.
@@ -726,6 +791,10 @@ class compressed_sliced_column_storage {
    * inferred from @p compression_config, so a buffer decodes with the codec it was encoded with
    * even when the active configuration has since changed.
    *
+   * Each input buffer is freed once its copy is queued on @p stream, so the input buffers must come
+   * from a resource that frees in stream order. The copies may still be queued on return. The
+   * caller synchronizes @p stream before it publishes the column to readers on other streams.
+   *
    * Public so that a serialized snapshot can be reconstructed directly into the shared memory
    * segment via `segment.construct<...>` (the segment manager is not a friend of this class). The
    * process-local path reaches it through the friended wrapper/handle instead.
@@ -747,12 +816,16 @@ class compressed_sliced_column_storage {
   /**
    * @brief Decompress this column's data/null-mask buffers and re-compress them with @p
    * target_config, returning a fresh storage object built via the reconstruct constructor.
+   *
+   * The scratch comes from @p compute_mr and @p host_compute_mr, as in the compressing
+   * constructor. Only the re-encoded buffers come from @p storage_mr.
    */
   [[nodiscard]] compressed_sliced_column_storage recompress(
     gqe::compression::configuration const& target_config,
-    memory_kind::type memory_kind,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const;
+    rmm::device_async_resource_ref storage_mr,
+    rmm::device_async_resource_ref compute_mr,
+    rmm::device_async_resource_ref host_compute_mr) const;
 
   /**
    * @brief Like @ref recompress, but constructs the recompressed storage directly inside @p segment
@@ -765,9 +838,10 @@ class compressed_sliced_column_storage {
   [[nodiscard]] compressed_sliced_column_storage* recompress_into_segment(
     shared_segment& segment,
     gqe::compression::configuration const& target_config,
-    memory_kind::type memory_kind,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const;
+    rmm::device_async_resource_ref storage_mr,
+    rmm::device_async_resource_ref compute_mr,
+    rmm::device_async_resource_ref host_compute_mr) const;
 
  protected:
   /// Re-encoded per-partition null-mask buffers and the codec chosen for them.
@@ -784,9 +858,9 @@ class compressed_sliced_column_storage {
    */
   [[nodiscard]] recompressed_null_mask recompress_null_mask(
     gqe::compression::configuration const& target_config,
-    memory_kind::type memory_kind,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const;
+    rmm::device_async_resource_ref compute_mr,
+    rmm::device_async_resource_ref host_compute_mr) const;
 
  private:
   // Recompressed per-partition device buffers and the selected formats. Shared by recompress() and
@@ -800,9 +874,9 @@ class compressed_sliced_column_storage {
   };
   [[nodiscard]] recompressed_buffers recompute_buffers(
     gqe::compression::configuration const& target_config,
-    memory_kind::type memory_kind,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const;
+    rmm::device_async_resource_ref compute_mr,
+    rmm::device_async_resource_ref host_compute_mr) const;
 };
 
 using shared_compressed_sliced_column_storage =
@@ -867,13 +941,15 @@ class compressed_sliced_column_interface : public column_base {
    * @brief Produce a copy of this column re-compressed with @p target_config.
    *
    * Used by the secondary-compression-on-load path in @ref
-   * compressed_sliced_column::deserialize_from_disk.
+   * compressed_sliced_column::deserialize_from_disk. The scratch comes from @p compute_mr, as in
+   * @ref compressed_sliced_column_storage::recompress.
    */
   [[nodiscard]] virtual std::unique_ptr<compressed_sliced_column_interface> recompress_buffers(
     gqe::compression::configuration target_config,
-    memory_kind::type memory_kind,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const = 0;
+    rmm::device_async_resource_ref storage_mr,
+    rmm::device_async_resource_ref compute_mr,
+    rmm::device_async_resource_ref host_compute_mr) const = 0;
 };
 
 /**
@@ -896,6 +972,7 @@ class basic_compressed_sliced_column : public compressed_sliced_column_interface
   [[nodiscard]] int64_t get_compressed_size() const override;
   [[nodiscard]] int64_t get_uncompressed_size() const override;
   [[nodiscard]] column_compression_statistics get_compression_stats() const override;
+  [[nodiscard]] std::vector<compression_unit_statistics> get_unit_stats() const override;
   [[nodiscard]] buffer_view data_buffer_view() const override;
   [[nodiscard]] gqe::compression::configuration const& get_compression_config() const override;
   /// @copydoc compressed_sliced_column_interface::serialize_to_disk
@@ -904,9 +981,10 @@ class basic_compressed_sliced_column : public compressed_sliced_column_interface
                          cuda::stream_ref stream) const override;
   [[nodiscard]] std::unique_ptr<compressed_sliced_column_interface> recompress_buffers(
     gqe::compression::configuration target_config,
-    memory_kind::type memory_kind,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override;
+    rmm::device_async_resource_ref storage_mr,
+    rmm::device_async_resource_ref compute_mr,
+    rmm::device_async_resource_ref host_compute_mr) const override;
   void deallocate(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
 
  protected:
@@ -933,20 +1011,25 @@ class compressed_sliced_column final : public basic_compressed_sliced_column<
   using allocator_type      = typename storage_type::allocator_type;
   using buffer_view         = typename storage_type::buffer_view;
 
-  compressed_sliced_column(cudf::column&& cudf_column,
+  /** @brief Compress @p cudf_column. The storage constructor documents the memory resources. */
+  compressed_sliced_column(cudf::column_view cudf_column,
                            int partition_size,
-                           memory_kind::type memory_kind,
                            gqe::compression::configuration compression_config,
                            cuda::stream_ref stream,
-                           rmm::device_async_resource_ref mr,
-                           allocator_type const& alloc = allocator_type{})
-    : base_type(std::move(cudf_column),
+                           rmm::device_async_resource_ref storage_mr,
+                           rmm::device_async_resource_ref compute_mr,
+                           rmm::device_async_resource_ref host_compute_mr,
+                           allocator_type const& alloc           = allocator_type{},
+                           gqe::compression::column_units* units = nullptr)
+    : base_type(cudf_column,
                 partition_size,
-                memory_kind,
                 std::move(compression_config),
                 stream,
-                mr,
-                alloc)
+                storage_mr,
+                compute_mr,
+                host_compute_mr,
+                alloc,
+                units)
   {
   }
 
@@ -992,9 +1075,11 @@ class compressed_sliced_column final : public basic_compressed_sliced_column<
    * enables a secondary format, the primary column is re-encoded on load and the smaller
    * representation is kept.
    * @param[in] stream CUDA stream used for the device copies and any on-load recompression work.
-   * @param[in] mr Device memory resource used for the reconstructed buffer allocations.
-   * @param[in] recompression_memory_kind Memory kind for buffers produced when re-encoding under
-   * secondary compression on load.
+   * @param[in] storage_mr Device memory resource used for the reconstructed buffer allocations.
+   * @param[in] compute_mr Device memory resource for the scratch of the re-encoding. Only the
+   * stored buffers are allocated from @p storage_mr.
+   * @param[in] host_compute_mr Host memory resource for the buffers read from the file and the
+   * scratch of a re-encoding pass the CPU compressor runs.
    * @return Process-local wrapper (fixed-width or string) reconstructed from the file.
    */
   [[nodiscard]] static std::unique_ptr<compressed_sliced_column_interface> deserialize_from_disk(
@@ -1002,8 +1087,9 @@ class compressed_sliced_column final : public basic_compressed_sliced_column<
     std::string const& column_name,
     gqe::compression::configuration const& compression_config,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr           = rmm::mr::get_current_device_resource_ref(),
-    memory_kind::type recompression_memory_kind = {});
+    rmm::device_async_resource_ref storage_mr,
+    rmm::device_async_resource_ref compute_mr,
+    rmm::device_async_resource_ref host_compute_mr);
 
   /// Wrap an already-built storage object (used by the recompress-on-load path).
   explicit compressed_sliced_column(storage_type&& storage) : base_type(std::move(storage)) {}
@@ -1151,13 +1237,20 @@ class string_compressed_sliced_column_storage : public compressed_sliced_column_
   using buffer_storage = typename base_type::buffer_storage;
   using buffer_view    = typename base_type::buffer_view;
 
-  string_compressed_sliced_column_storage(cudf::column&& cudf_column,
+  /**
+   * @brief Compress @p cudf_column.
+   *
+   * The fixed-width storage constructor documents the memory resources and @p units.
+   */
+  string_compressed_sliced_column_storage(cudf::column_view cudf_column,
                                           int partition_size,
-                                          memory_kind::type memory_kind,
                                           gqe::compression::configuration compression_config,
                                           cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr,
-                                          allocator_type const& alloc);
+                                          rmm::device_async_resource_ref storage_mr,
+                                          rmm::device_async_resource_ref compute_mr,
+                                          rmm::device_async_resource_ref host_compute_mr,
+                                          allocator_type const& alloc,
+                                          gqe::compression::column_units* units = nullptr);
 
   /// @copydoc string_compressed_sliced_column_interface::is_large_string
   [[nodiscard]] bool is_large_string() const;
@@ -1172,14 +1265,18 @@ class string_compressed_sliced_column_storage : public compressed_sliced_column_
    * @brief Compress the string column's character and offset buffers independently.
    *
    * @param[in] cudf_column String column to compress.
-   * @param[in] memory_kind Memory kind used for compressed buffers.
    * @param[in] stream CUDA stream used for compression.
-   * @param[in] mr Memory resource used for temporary and output allocations.
+   * @param[in] storage_mr Memory resource the stored partitions are allocated from.
+   * @param[in] compute_mr Device memory resource for the staged inputs and candidate outputs.
+   * @param[in] host_compute_mr Host memory resource for the scratch of a CPU pass.
+   * @param[in,out] units The plan and the candidates of the column's units, if any.
    */
-  void compress(cudf::column&& cudf_column,
-                memory_kind::type memory_kind,
+  void compress(cudf::column_view cudf_column,
                 cuda::stream_ref stream,
-                rmm::device_async_resource_ref mr);
+                rmm::device_async_resource_ref storage_mr,
+                rmm::device_async_resource_ref compute_mr,
+                rmm::device_async_resource_ref host_compute_mr,
+                gqe::compression::column_units* units);
 
   /**
    * @brief Return a non-owning view of the partitioned character data buffer.
@@ -1201,7 +1298,8 @@ class string_compressed_sliced_column_storage : public compressed_sliced_column_
     return buffer_view(_offset_buffer.element_type,
                        std::span<gqe::storage::buffer const>{_offset_buffer.buffers.data(),
                                                              _offset_buffer.buffers.size()},
-                       _offset_buffer.compression_format);
+                       _offset_buffer.compression_format,
+                       _offset_buffer.decompression_backend);
   }
 
   /**
@@ -1226,6 +1324,11 @@ class string_compressed_sliced_column_storage : public compressed_sliced_column_
    * @copydoc gqe::storage::column_base::get_compression_stats()
    */
   [[nodiscard]] column_compression_statistics get_compression_stats() const;
+
+  /**
+   * @copydoc gqe::storage::column_base::get_unit_stats()
+   */
+  [[nodiscard]] std::vector<compression_unit_statistics> get_unit_stats() const;
 
   /**
    * @brief Explicitly deallocate all backing partition buffers.
@@ -1260,7 +1363,8 @@ class string_compressed_sliced_column_storage : public compressed_sliced_column_
    * The character partitions populate the inherited data buffer, the offset partitions populate the
    * offset buffer, and @p partition_char_array_sizes records the per-partition uncompressed
    * character byte counts. Each buffer's codec is taken from the matching `*_format` argument
-   * rather than inferred from @p compression_config.
+   * rather than inferred from @p compression_config. The input buffers must come from a resource
+   * that frees in stream order, as for the fixed-width reconstruct constructor.
    *
    * Public for the same reason as the fixed-width reconstruct constructor: to allow direct
    * `segment.construct<...>` reconstruction into the shared memory segment.
@@ -1288,9 +1392,10 @@ class string_compressed_sliced_column_storage : public compressed_sliced_column_
    */
   [[nodiscard]] string_compressed_sliced_column_storage recompress(
     gqe::compression::configuration const& target_config,
-    memory_kind::type memory_kind,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const;
+    rmm::device_async_resource_ref storage_mr,
+    rmm::device_async_resource_ref compute_mr,
+    rmm::device_async_resource_ref host_compute_mr) const;
 
   /**
    * @brief Like @ref recompress, but constructs the recompressed storage directly inside @p segment
@@ -1302,9 +1407,10 @@ class string_compressed_sliced_column_storage : public compressed_sliced_column_
   [[nodiscard]] string_compressed_sliced_column_storage* recompress_into_segment(
     shared_segment& segment,
     gqe::compression::configuration const& target_config,
-    memory_kind::type memory_kind,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const;
+    rmm::device_async_resource_ref storage_mr,
+    rmm::device_async_resource_ref compute_mr,
+    rmm::device_async_resource_ref host_compute_mr) const;
 
  private:
   // Recompressed per-partition device buffers (chars, offsets, null mask), preserved char-array
@@ -1322,9 +1428,9 @@ class string_compressed_sliced_column_storage : public compressed_sliced_column_
   };
   [[nodiscard]] recompressed_buffers recompute_buffers(
     gqe::compression::configuration const& target_config,
-    memory_kind::type memory_kind,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const;
+    rmm::device_async_resource_ref compute_mr,
+    rmm::device_async_resource_ref host_compute_mr) const;
 
   buffer_storage _offset_buffer;
   vector_type<cudf::size_type> _partition_char_array_sizes;
@@ -1373,6 +1479,7 @@ class basic_string_compressed_sliced_column : public string_compressed_sliced_co
   [[nodiscard]] int64_t get_compressed_size() const override;
   [[nodiscard]] int64_t get_uncompressed_size() const override;
   [[nodiscard]] column_compression_statistics get_compression_stats() const override;
+  [[nodiscard]] std::vector<compression_unit_statistics> get_unit_stats() const override;
   [[nodiscard]] bool is_large_string() const override;
   [[nodiscard]] buffer_view data_buffer_view() const override;
   [[nodiscard]] buffer_view char_buffer_view() const override;
@@ -1385,9 +1492,10 @@ class basic_string_compressed_sliced_column : public string_compressed_sliced_co
                          cuda::stream_ref stream) const override;
   [[nodiscard]] std::unique_ptr<compressed_sliced_column_interface> recompress_buffers(
     gqe::compression::configuration target_config,
-    memory_kind::type memory_kind,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override;
+    rmm::device_async_resource_ref storage_mr,
+    rmm::device_async_resource_ref compute_mr,
+    rmm::device_async_resource_ref host_compute_mr) const override;
   void deallocate(cuda::stream_ref stream, rmm::device_async_resource_ref mr) override;
 
  protected:
@@ -1418,20 +1526,25 @@ class string_compressed_sliced_column final
   using buffer_view    = typename storage_type::buffer_view;
   using offsets_type   = typename storage_type::offsets_type;
 
-  string_compressed_sliced_column(cudf::column&& cudf_column,
+  /** @brief Compress @p cudf_column. The storage constructor documents the memory resources. */
+  string_compressed_sliced_column(cudf::column_view cudf_column,
                                   int partition_size,
-                                  memory_kind::type memory_kind,
                                   gqe::compression::configuration compression_config,
                                   cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr,
-                                  allocator_type const& alloc = allocator_type{})
-    : base_type(std::move(cudf_column),
+                                  rmm::device_async_resource_ref storage_mr,
+                                  rmm::device_async_resource_ref compute_mr,
+                                  rmm::device_async_resource_ref host_compute_mr,
+                                  allocator_type const& alloc           = allocator_type{},
+                                  gqe::compression::column_units* units = nullptr)
+    : base_type(cudf_column,
                 partition_size,
-                memory_kind,
                 std::move(compression_config),
                 stream,
-                mr,
-                alloc)
+                storage_mr,
+                compute_mr,
+                host_compute_mr,
+                alloc,
+                units)
   {
   }
 
@@ -1504,10 +1617,13 @@ extern template class string_compressed_sliced_column_storage<true, shared_memor
  * @brief Reconstruct a serialized column directly into the shared memory segment.
  *
  * Parses @p file_path and constructs the matching shared column storage (fixed-width or one of the
- * string variants) in @p segment via `segment.construct`, returning a handle to it. Partition
- * payloads are allocated through @p mr, which must be the segment-backed resource so the column
- * data lives in the segment. Secondary-compression-on-load is not applied, because it is
- * unsupported for shared storage and serialization already forbids secondary compression.
+ * string variants) in @p segment via `segment.construct`, returning a handle to it.
+ *
+ * - The partitions are stored through @p storage_mr, which must be the segment-backed resource.
+ * - The buffers read from the file are staged in @p host_compute_mr, so only the stored copies
+ *   enter the segment.
+ * - Secondary compression on load is not applied. Shared storage does not support it, and
+ *   serialization forbids it.
  *
  * @return The column layout + the constructed storage's segment address, plus the column's row
  * count (the row group's row count, shared by all its columns).
@@ -1523,7 +1639,8 @@ struct deserialized_column_storage {
   std::filesystem::path const& file_path,
   gqe::compression::configuration const& compression_config,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  rmm::device_async_resource_ref storage_mr,
+  rmm::device_async_resource_ref host_compute_mr);
 
 /**
  * @brief Common row-group behavior consumed by in-memory read tasks.
@@ -1687,15 +1804,22 @@ class in_memory_table_interface : public table {
    *
    * @param[in] opt_params Active optimization parameters used to locate the snapshot and rebuild
    * columns.
-   * @param[in] mr Memory resource the reconstructed column/zone-map payloads are allocated from.
-   * For a shared table this must be the cached segment-backed resource (the catalog sources
+   * @param[in] storage_mr Memory resource the reconstructed column/zone-map payloads are allocated
+   * from. For a shared table this must be the cached segment-backed resource (the catalog sources
    * it via `get_table_memory_resource`), so the data lands in the segment.
+   * @param[in] compute_mr Device memory resource for the scratch of the recompress-on-load work.
+   * Only the stored buffers are allocated from @p storage_mr.
+   * @param[in] host_compute_mr Host memory resource for the buffers read from disk and the scratch
+   * of a recompress-on-load pass the CPU compressor runs. The caller takes it from the task manager
+   * context, because a shared table has none.
    * @param[in] statistics Statistics manager to repopulate, or nullptr when the table has none.
    */
   virtual void deserialize_table_from_disk(std::string const& table_serialized_data_root,
                                            std::string const& table_name,
                                            optimization_parameters const& opt_params,
-                                           rmm::device_async_resource_ref mr,
+                                           rmm::device_async_resource_ref storage_mr,
+                                           rmm::device_async_resource_ref compute_mr,
+                                           rmm::device_async_resource_ref host_compute_mr,
                                            cuda::stream_ref stream,
                                            table_statistics_manager* statistics) = 0;
 
@@ -1814,7 +1938,9 @@ class in_memory_table : public in_memory_table_interface {
   void deserialize_table_from_disk(std::string const& table_serialized_data_root,
                                    std::string const& table_name,
                                    optimization_parameters const& opt_params,
-                                   rmm::device_async_resource_ref mr,
+                                   rmm::device_async_resource_ref storage_mr,
+                                   rmm::device_async_resource_ref compute_mr,
+                                   rmm::device_async_resource_ref host_compute_mr,
                                    cuda::stream_ref stream,
                                    table_statistics_manager* statistics) override;
 
@@ -1965,7 +2091,9 @@ class shared_in_memory_table : public in_memory_table_interface {
   void deserialize_table_from_disk(std::string const& table_serialized_data_root,
                                    std::string const& table_name,
                                    optimization_parameters const& opt_params,
-                                   rmm::device_async_resource_ref mr,
+                                   rmm::device_async_resource_ref storage_mr,
+                                   rmm::device_async_resource_ref compute_mr,
+                                   rmm::device_async_resource_ref host_compute_mr,
                                    cuda::stream_ref stream,
                                    table_statistics_manager* statistics) override;
 
@@ -2385,10 +2513,11 @@ class in_memory_write_task : public write_task_base {
    * @param[in] input The input task emitting new data.
    * @param[in] non_owned_memory_resource Memory resource used to materialize columns.
    * @param[in] row_group_appender Destination table appender.
-   * @param[in] memory_kind Memory kind of the destination table.
    * @param[in] column_indexes Destination index for each input column.
    * @param[in] data_types Expected input column types.
    * @param[in] statistics Statistics manager updated after a successful append.
+   * @param[in] row_group Position of the written row group among those of the write.
+   * @param[in] compression_plan The formats a replayed plan gives the units of the table, or null.
    */
   in_memory_write_task(context_reference ctx_ref,
                        int32_t task_id,
@@ -2396,10 +2525,11 @@ class in_memory_write_task : public write_task_base {
                        std::shared_ptr<task> input,
                        rmm::device_async_resource_ref non_owned_memory_resource,
                        row_group_appender_t row_group_appender,
-                       memory_kind::type memory_kind,
                        std::vector<cudf::size_type> column_indexes,
                        std::vector<cudf::data_type> data_types,
-                       table_statistics_manager* statistics);
+                       table_statistics_manager* statistics,
+                       size_t row_group,
+                       std::shared_ptr<optimizer::table_compression_plan const> compression_plan);
 
   in_memory_write_task(const in_memory_write_task&)            = delete;
   in_memory_write_task& operator=(const in_memory_write_task&) = delete;
@@ -2409,10 +2539,11 @@ class in_memory_write_task : public write_task_base {
  private:
   rmm::device_async_resource_ref _non_owned_memory_resource;
   row_group_appender_t _row_group_appender;
-  memory_kind::type _memory_kind;
   std::vector<cudf::size_type> _column_indexes;
   std::vector<cudf::data_type> _data_types;
   table_statistics_manager* _statistics;
+  size_t _row_group;
+  std::shared_ptr<optimizer::table_compression_plan const> _compression_plan;
 };
 
 /**

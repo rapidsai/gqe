@@ -24,7 +24,6 @@
 #include <gqe/task_manager/service.hpp>
 #include <gqe/task_manager_context.hpp>
 #include <gqe/utility/cuda.hpp>
-#include <gqe/utility/fault_injection.hpp>
 #include <gqe/utility/logger.hpp>
 #include <gqe/utility/thread_entry.hpp>
 
@@ -38,6 +37,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <fstream>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -54,46 +55,36 @@ constexpr auto fail_stop_grace_period = std::chrono::seconds(5);
 /**
  * @brief Test-only fault injection that fails `SetPeerInfo` on demand.
  *
- * If the trigger file named by the environment variable `GQE_TEST_FAIL_SET_PEER_INFO_FILE` (see
- * `gqe/utility/fault_injection.hpp`) has a line for @p rank, this sleeps for the line's optional
- * delay and then throws. It runs after the peer info has been applied, so the failure comes at the
- * end of bootstrap: the node manager sees a failed bootstrap, the failing task manager fail-stops,
- * and lower ranks that already received their peer info stay ready. Tests use it to hold the node
- * manager in its restart-retry loop, and the delay to make each failing restart attempt take a
- * known time.
+ * If the environment variable `GQE_TEST_FAIL_SET_PEER_INFO_FILE` names an existing file with a line
+ * `<rank> [<delay_seconds>]` for @p rank, this sleeps for the optional delay and then throws. It
+ * runs after the peer info has been applied, so the failure comes at the end of bootstrap: the node
+ * manager sees a failed bootstrap, the failing task manager fail-stops, and lower ranks that
+ * already received their peer info stay ready. Tests use it to hold the node manager in its
+ * restart-retry loop, and the delay to make each failing restart attempt take a known time.
  *
  * Compiled only with the CMake option `GQE_ENABLE_FAULT_INJECTION`, which is off by default.
+ *
+ * The trigger is a file rather than the variable alone because spawned task managers inherit the
+ * node manager's environment. A test can then start the node manager normally, create the file to
+ * make every restart fail, and remove it to let the next retry succeed.
  */
 void inject_set_peer_info_failure_for_tests(int rank)
 {
-  auto const trigger =
-    utility::fault_injection::find_trigger("GQE_TEST_FAIL_SET_PEER_INFO_FILE", rank);
-  if (!trigger) { return; }
+  auto const* path = std::getenv("GQE_TEST_FAIL_SET_PEER_INFO_FILE");
+  if (path == nullptr) { return; }
 
-  std::this_thread::sleep_for(trigger->delay);
-  throw std::runtime_error(std::format("Injected SetPeerInfo failure for rank {}", rank));
-}
-
-/**
- * @brief Test-only fault injection that fails `InitNvshmem` on demand.
- *
- * If the trigger file named by the environment variable `GQE_TEST_FAIL_INIT_NVSHMEM_FILE` (see
- * `gqe/utility/fault_injection.hpp`) has a line for @p rank, this sleeps for the line's optional
- * delay and then throws. It runs before the rank joins the NVSHMEM collective, so with several
- * ranks the other ranks wait in the collective for a rank that never arrives: the failure that
- * the node manager must report at once, instead of after the deadline of each rank in turn. Tests
- * use it to check that a bootstrap with one failed rank fails fast.
- *
- * Compiled only with the CMake option `GQE_ENABLE_FAULT_INJECTION`, which is off by default.
- */
-void inject_init_nvshmem_failure_for_tests(int rank)
-{
-  auto const trigger =
-    utility::fault_injection::find_trigger("GQE_TEST_FAIL_INIT_NVSHMEM_FILE", rank);
-  if (!trigger) { return; }
-
-  std::this_thread::sleep_for(trigger->delay);
-  throw std::runtime_error(std::format("Injected InitNvshmem failure for rank {}", rank));
+  std::ifstream file(path);
+  std::string line;
+  while (std::getline(file, line)) {
+    std::istringstream fields(line);
+    int listed_rank   = 0;
+    int delay_seconds = 0;
+    if (!(fields >> listed_rank) || listed_rank != rank) { continue; }
+    if (fields >> delay_seconds) {
+      std::this_thread::sleep_for(std::chrono::seconds(delay_seconds));
+    }
+    throw std::runtime_error(std::format("Injected SetPeerInfo failure for rank {}", rank));
+  }
 }
 #endif
 
@@ -147,9 +138,6 @@ void task_manager::run()
         throw std::runtime_error(
           std::format("Spawn rank {} does not match NVSHMEM rank {}", _config.rank, rank));
       }
-#ifdef GQE_ENABLE_FAULT_INJECTION
-      inject_init_nvshmem_failure_for_tests(rank);
-#endif
       if (!_device) { enter_device(rank); }
 
       nvshmemx_uniqueid_t uid;

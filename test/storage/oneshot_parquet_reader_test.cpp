@@ -518,13 +518,8 @@ TEST_F(OneshotParquetReaderTest, ReadableViewProvidesIterateTask)
   write_table_to_file(input->view(), {"col_0"}, filepath);
 
   gqe::storage::parquet_table table{{filepath}};
-  auto task = table.readable_view()
-                ->get_read_pipeline(gqe::source_reader_type::oneshot,
-                                    "t",
-                                    nullptr,
-                                    {"col_0"},
-                                    {cudf::data_type{cudf::type_id::INT64}})
-                .source;
+  auto task =
+    table.readable_view()->get_iterate_task({"col_0"}, {cudf::data_type{cudf::type_id::INT64}});
   ASSERT_NE(task, nullptr);
 
   auto result       = execute_once(*task, gqe::qep::state_container_view{}, ctx_ref());
@@ -539,14 +534,9 @@ TEST_F(OneshotParquetReaderTest, ReadableViewForwardsPrunerIndex)
 
   // An out-of-range partition column index throws at task construction, proving the index is
   // forwarded to the underlying read task's Hive-pruning configuration.
-  EXPECT_THROW(
-    std::ignore = table.readable_view()->get_read_pipeline(gqe::source_reader_type::oneshot,
-                                                           "t",
-                                                           nullptr,
-                                                           {"col_0"},
-                                                           {cudf::data_type{cudf::type_id::INT64}},
-                                                           1),
-    std::invalid_argument);
+  EXPECT_THROW(std::ignore = table.readable_view()->get_iterate_task(
+                 {"col_0"}, {cudf::data_type{cudf::type_id::INT64}}, 1),
+               std::invalid_argument);
 }
 
 TEST_F(OneshotParquetReaderTest, EmptySourceSplitPreservesOutputShape)

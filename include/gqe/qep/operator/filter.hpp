@@ -38,7 +38,7 @@ namespace qep {
  * data-column state through without copying or changing direct/indirect representation. Constant
  * predicates must be eliminated before constructing the task.
  */
-class filter_task : public stateless_transform_task {
+class filter_task : public optional_transform_task {
  public:
   /**
    * @brief Construct a filter task.
@@ -50,7 +50,7 @@ class filter_task : public stateless_transform_task {
   explicit filter_task(std::unique_ptr<gqe::expression> condition);
 
   /**
-   * @copydoc stateless_transform_task::next
+   * @copydoc optional_transform_task::next
    */
   [[nodiscard]] std::optional<state_container> next(
     state_container_view inputs,

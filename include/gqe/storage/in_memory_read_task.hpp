@@ -42,7 +42,8 @@ class in_memory_read_task : public read_task_base {
    * @param[in] ctx_ref The context in which the current task is running in.
    * @param[in] task_id Globally unique identifier of the task.
    * @param[in] stage_id Stage of the current task.
-   * @param[in] row_groups The row groups assigned to this task.
+   * @param[in] pruning_results The row groups assigned to this task, along with information on
+   * which partitions should be read.
    * @param[in] column_indexes Columns to be loaded.
    * @param[in] data_types Expected data types of each column. If the actual data type of a loaded
    * column is different from expected, the column will be casted to the data type specified. Must
@@ -61,7 +62,7 @@ class in_memory_read_task : public read_task_base {
   in_memory_read_task(context_reference ctx_ref,
                       int32_t task_id,
                       int32_t stage_id,
-                      std::vector<const row_group_interface*> row_groups,
+                      std::unique_ptr<pruning_results_t> pruning_results,
                       std::vector<cudf::size_type> column_indexes,
                       std::vector<cudf::data_type> data_types,
                       memory_kind::type memory_kind,
@@ -75,8 +76,12 @@ class in_memory_read_task : public read_task_base {
   void execute() override;
 
  private:
-  /// Determine if a zero-copy read is possible, based on the number of row group partitions and
-  /// environment parameters.
+  /**
+   * Determine if a zero-copy read is possible, based on the number of row group partitions and
+   * environment parameters.
+   *
+   * @param pruning_results Row groups and their pruning results to check.
+   */
   [[nodiscard]] bool is_zero_copy_possible(const pruning_results_t& pruning_results) const;
 
   /// Construct an empty table with the schema of the read task and emit it as an owned result.
@@ -88,8 +93,9 @@ class in_memory_read_task : public read_task_base {
   /// Copy one or more row groups to GPU memory and emit an owned result.
   void emit_copied_result(std::unique_ptr<pruning_results_t> pruning_results);
 
-  std::vector<const row_group_interface*>
-    _row_groups; /**< Non-owning references to the row groups assigned to this task. */
+  std::unique_ptr<pruning_results_t>
+    _pruning_results; /**< Row groups assigned to this task, with their pruning results. The row
+                         groups are not owned. */
   std::vector<cudf::size_type> _column_indexes;
   std::vector<cudf::data_type> _data_types;
   memory_kind::type _memory_kind;

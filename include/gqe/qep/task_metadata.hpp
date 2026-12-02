@@ -74,9 +74,6 @@ enum class lowering_role : std::uint8_t {
 
   join_complete,  ///< Finish marking after all join probes complete.
   join_scan,      ///< Emit matched or unmatched join build rows.
-
-  read_resolve,      ///< Resolve source references into deferred columns.
-  join_materialize,  ///< Gather selective sources of the completed join output.
 };
 
 /**

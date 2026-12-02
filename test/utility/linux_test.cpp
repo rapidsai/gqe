@@ -29,10 +29,12 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 namespace gqe {
 namespace {
@@ -216,6 +218,31 @@ TEST(LinuxUtilityTest, ScopedCpuAffinity)
 
 }  // namespace
 }  // namespace gqe
+
+TEST(LinuxUtilityTest, CpuSetListsItsIds)
+{
+  gqe::cpu_set ids;
+  EXPECT_TRUE(ids.ids().empty());
+  EXPECT_EQ(ids.to_list(), "");
+  ids.add(5).add(0).add(2);
+  EXPECT_EQ(ids.ids(), (std::vector<int>{0, 2, 5}));
+  EXPECT_EQ(ids.to_list(), "0,2,5");
+}
+
+TEST(LinuxUtilityTest, NodesHoldMemoryUpToTheirFreeMemory)
+{
+  auto const nodes = gqe::utility::cpu_bearing_numa_nodes();
+  if (nodes.empty()) { GTEST_SKIP() << "No CPU-bearing NUMA node is available"; }
+  auto const chosen = gqe::cpu_set(nodes.back());
+  auto const free   = gqe::utility::numa_node_memory(chosen, true);
+  auto const total  = gqe::utility::numa_node_memory(chosen, false);
+  EXPECT_LE(free, total);
+  EXPECT_GT(total, 0);
+  EXPECT_NO_THROW(gqe::utility::check_numa_nodes_hold(0, chosen));
+  EXPECT_THROW(gqe::utility::check_numa_nodes_hold(total + 1, chosen), std::runtime_error);
+  EXPECT_THROW(gqe::utility::check_numa_nodes_hold(std::numeric_limits<std::size_t>::max(), chosen),
+               std::runtime_error);
+}
 
 TEST(LinuxUtilityTest, RelativeMembindIsUnsupported)
 {

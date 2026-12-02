@@ -55,27 +55,26 @@ enum class perfect_hash_join_build_input {
  *
  * # Input shape
  *
- * Each `next` input is a validated column-bearing logical relation, with or without a valid mask.
- * `next` compacts masked input, so the materialized relation holds only selected rows and every
- * probe reads only those rows. A false or null mask entry rejects its row. A `cudf_column_view`
- * remains borrowed while retained by the accumulator. Its external storage owner must remain alive
- * until the work enqueued by `finalize` completes on the supplied stream.
+ * Each `next` input is a validated column-bearing logical relation. All chunks in one fold must
+ * either have a valid mask or omit it. Mixing masked and unmasked chunks throws `std::logic_error`.
+ * A `cudf_column_view` remains borrowed while retained by the accumulator. Its external storage
+ * owner must remain alive until the work enqueued by `finalize` completes on the supplied stream.
  *
  * # State and output shapes
  *
  * `initialize` returns `[task_private]`. `finalize` returns `[task_private]`; that slot contains
  * the materialized state consumed by `perfect_hash_join_probe_task::initialize`. The state retains
- * the original logical width, the logical-to-materialized layout, and concatenated direct columns.
- * It has no valid mask.
+ * the original logical width, the logical-to-materialized layout, concatenated direct columns, and
+ * the optional concatenated mask.
  *
  * ## Thread, stream, and memory-resource safety
  *
- * Concurrent `next` calls each append one complete compacted chunk atomically under the
- * accumulator mutex. The fold lifecycle calls `finalize` after all `next` calls return. Each call
- * enqueues all work on its supplied stream and uses its supplied memory resource for every
- * allocation. After asynchronous concatenation is enqueued, input deallocation streams are ordered
- * behind it and the input states are released. QEP supplies cross-stream readiness before a probe
- * consumes the immutable result.
+ * Concurrent `next` calls validate and fix the fold's masked or unmasked form under the accumulator
+ * mutex, then append one complete selectively materialized chunk atomically. The fold lifecycle
+ * calls `finalize` after all `next` calls return. Each call enqueues all work on its supplied
+ * stream and uses its supplied memory resource for every allocation. After asynchronous
+ * concatenation is enqueued, input deallocation streams are ordered behind it and the input states
+ * are released. QEP supplies cross-stream readiness before a probe consumes the immutable result.
  *
  */
 class perfect_hash_join_build_task : public fold_task {

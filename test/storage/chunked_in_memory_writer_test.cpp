@@ -17,10 +17,13 @@
 
 #include <gqe/storage/chunked_in_memory_writer.hpp>
 
+#include "../../src/storage/in_memory_common.hpp"
 #include "../utility.hpp"
 
 #include <gqe/catalog.hpp>
 #include <gqe/node_manager/context.hpp>
+#include <gqe/optimizer/compression_cost_model.hpp>
+#include <gqe/optimizer/compression_plan.hpp>
 #include <gqe/qep/shapes/write_statistics.hpp>
 #include <gqe/qep/state.hpp>
 #include <gqe/storage/in_memory.hpp>
@@ -34,6 +37,7 @@
 #include <gtest/gtest.h>
 
 #include <boost/interprocess/shared_memory_object.hpp>
+#include <cuda/memory_pool>
 #include <cudf/copying.hpp>
 #include <cudf/sorting.hpp>
 #include <rmm/cuda_device.hpp>
@@ -45,9 +49,17 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
+
+namespace {
+
+/** @brief Host compute memory for these tests: CCCL's pinned pool, which frees in stream order. */
+rmm::device_async_resource_ref test_host_compute_mr() { return cuda::pinned_default_memory_pool(); }
+
+}  // namespace
 
 namespace {
 
@@ -580,4 +592,106 @@ TEST_F(SharedChunkedInMemoryWriterTest, SharedTableConcurrentNextWritesAllRows)
   auto output        = read_table(*attached, data_types, ctx_ref());
   auto sorted_output = cudf::sort(output->view());
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected->view(), sorted_output->view());
+}
+
+/// A row group reports its units under the column and row group it was written as, with the
+/// candidates of automatic selection, or with the formats of a plan and no candidates. A column
+/// with nulls is stored contiguously under automatic selection, as one uncompressed unit.
+TEST_F(ChunkedInMemoryWriterTest, WriteRowGroupRecordsUnitsAndFollowsAPlan)
+{
+  auto const data_types = std::vector<cudf::data_type>{cudf::data_type{cudf::type_id::INT64}};
+  auto table            = make_table({"a"}, data_types);
+  auto appender         = table->get_row_group_appender();
+  gqe::compression::configuration config{
+    .primary_compression_format                 = gqe::compression_format::none,
+    .secondary_compression_format               = gqe::compression_format::none,
+    .compression_chunk_size                     = 1 << 16,
+    .compression_ratio_threshold                = 1.0,
+    .secondary_compression_ratio_threshold      = 1.0,
+    .secondary_compression_multiplier_threshold = 1.0,
+    .use_cpu_compression                        = false,
+    .compression_level                          = 10,
+    .decompress_backend                         = gqe::decompression_backend::sm,
+    .auto_selection = gqe::optimizer::make_cost_parameters("gb200", std::nullopt, std::nullopt)};
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = rmm::mr::get_current_device_resource_ref();
+
+  std::vector<int64_t> values(1 << 12);
+  std::iota(values.begin(), values.end(), 0);
+  auto const write = [&](size_t row_group,
+                         gqe::optimizer::table_compression_plan const* plan,
+                         bool with_nulls = false) {
+    std::vector<bool> validity(values.size(), true);
+    if (with_nulls) { validity[3] = false; }
+    cudf::test::fixed_width_column_wrapper<int64_t> column(
+      values.begin(), values.end(), validity.begin());
+    auto input = make_table_from_columns(column.release());
+    return gqe::storage::detail::write_row_group(appender,
+                                                 input->view(),
+                                                 mr,
+                                                 {0},
+                                                 data_types,
+                                                 config,
+                                                 1 << 10,
+                                                 row_group,
+                                                 plan,
+                                                 stream,
+                                                 mr,
+                                                 test_host_compute_mr())
+      .value();
+  };
+
+  auto const chosen = write(5, nullptr);
+  ASSERT_EQ(chosen.unit_stats.size(), 1u);
+  EXPECT_EQ(chosen.unit_stats[0].column_id, 0u);
+  EXPECT_EQ(chosen.unit_stats[0].part, gqe::column_part::value);
+  EXPECT_EQ(chosen.unit_stats[0].row_group, 5u);
+  EXPECT_FALSE(chosen.unit_stats[0].candidates.empty());
+  auto const contiguous = write(5, nullptr, /*with_nulls=*/true);
+  ASSERT_EQ(contiguous.unit_stats.size(), 1u);
+  EXPECT_EQ(contiguous.unit_stats[0].format, gqe::compression_format::none);
+  EXPECT_FALSE(contiguous.unit_stats[0].backend.has_value());
+  EXPECT_EQ(contiguous.unit_stats[0].compressed_size, contiguous.unit_stats[0].uncompressed_size);
+  EXPECT_TRUE(contiguous.unit_stats[0].candidates.empty());
+
+  // Row group 6 has the size the plan was made for and row group 8 one byte more.
+  auto const size = std::to_string(chosen.unit_stats[0].uncompressed_size);
+  auto const plan = gqe::optimizer::compression_plan::parse(R"({"units": [
+    {"table": "t", "column": "a", "part": "value", "row_group": 6, "format": "cascaded",
+     "backend": "sm", "uncompressed_size": )" + size + R"(},
+    {"table": "t", "column": "a", "part": "value", "row_group": 8, "format": "cascaded",
+     "backend": "sm", "uncompressed_size": )" + size + R"(1}]})");
+  std::vector<std::string> const column_names{"a"};
+  auto const table_plan = plan.table("t", column_names);
+  auto const planned    = write(6, &table_plan);
+  ASSERT_EQ(planned.unit_stats.size(), 1u);
+  EXPECT_EQ(planned.unit_stats[0].format, gqe::compression_format::cascaded);
+  EXPECT_EQ(planned.unit_stats[0].backend, gqe::decompression_backend::sm);
+  EXPECT_TRUE(planned.unit_stats[0].candidates.empty());
+
+  // Row group 7 is not in the plan, and row group 8 was planned for another size.
+  EXPECT_THROW(std::ignore = write(7, &table_plan), std::invalid_argument);
+  EXPECT_THROW(std::ignore = write(8, &table_plan), std::invalid_argument);
+}
+
+/// The chunks of a fold arrive in no fixed order, so a plan cannot name their row groups.
+TEST_F(ChunkedInMemoryWriterTest, RejectsACompressionPlan)
+{
+  auto const data_types = std::vector<cudf::data_type>{cudf::data_type{cudf::type_id::INT64}};
+  auto table            = make_table({"a"}, data_types);
+  gqe::storage::chunked_in_memory_write_task task{
+    table->get_row_group_appender(), table->get_memory_kind(), {0}, data_types};
+  auto accumulator = task.initialize(ctx_ref());
+
+  cudf::test::fixed_width_column_wrapper<int64_t> column({1, 2, 3});
+  auto input_table = make_table_from_columns(column.release());
+  auto input       = gqe::qep::state_container_builder()
+                 .add_state(std::move(*input_table), gqe::query_stream::default_stream())
+                 .build();
+  get_query_ctx()->parameters.compression_format_plan_path = "plan.json";
+  EXPECT_THROW(task.next(gqe::qep::state_container_view(input),
+                         gqe::qep::state_container_view(accumulator),
+                         ctx_ref()),
+               std::logic_error);
+  get_query_ctx()->parameters.compression_format_plan_path.clear();
 }

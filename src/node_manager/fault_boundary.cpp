@@ -22,8 +22,6 @@
 
 #include <cuda_runtime_api.h>
 
-#include <arrow/flight/types.h>
-
 #include <format>
 #include <tuple>
 
@@ -125,49 +123,34 @@ rank_result<proto::RefreshStatsResponse> task_manager_client::refresh_stats(
 // Node manager side: node teardown
 // ============================================================================
 
-std::string_view teardown_reason_description(teardown_reason reason) noexcept
+shared_memory_unrecoverable_error teardown_state::make_error(std::string const& cause)
 {
-  switch (reason) {
-    case teardown_reason::shared_memory_unrecoverable: return "the shared memory is unrecoverable";
-    case teardown_reason::task_managers_unavailable:
-      return "the task managers could not be restarted";
-  }
-  return "of an unknown reason";
+  return shared_memory_unrecoverable_error(std::format(
+    "The node manager is shutting down because the shared memory is unrecoverable. Restart it and "
+    "reload every table. Cause: {}",
+    cause));
 }
 
-std::string teardown_state::make_message(teardown_reason reason, std::string const& cause)
+shared_memory_unrecoverable_error teardown_state::begin(std::string cause)
 {
-  return std::format(
-    "The node manager is shutting down because {}. Restart it and reload every table. Cause: {}",
-    teardown_reason_description(reason),
-    cause);
-}
-
-void teardown_state::begin(teardown_reason reason, std::string cause)
-{
+  std::string first_cause;
   {
     std::scoped_lock guard(_mutex);
     if (!_has_begun.load(std::memory_order_relaxed)) {
-      _reason = reason;
-      _cause  = std::move(cause);
+      _cause = std::move(cause);
       _has_begun.store(true, std::memory_order_release);
       GQE_LOG_CRITICAL("Node manager: beginning node teardown: {}", _cause);
     }
+    first_cause = _cause;
   }
   _cv.notify_all();
-}
-
-void teardown_state::begin_and_throw(teardown_reason reason, std::string cause)
-{
-  begin(reason, std::move(cause));
-  throw_error();
+  return make_error(first_cause);
 }
 
 bool teardown_state::begin_if_poisoned(std::string_view observer)
 {
   if (!has_begun() && is_shared_memory_poisoned()) {
-    begin(teardown_reason::shared_memory_unrecoverable,
-          std::format("{}: {}", observer, shared_memory_poison_cause()));
+    std::ignore = begin(std::format("{}: {}", observer, shared_memory_poison_cause()));
   }
   return has_begun();
 }
@@ -184,61 +167,23 @@ std::optional<std::string> teardown_state::cause() const
   return _cause;
 }
 
-std::optional<teardown_reason> teardown_state::reason() const
+std::optional<shared_memory_unrecoverable_error> teardown_state::error() const
 {
-  if (!has_begun()) { return std::nullopt; }
-  std::scoped_lock guard(_mutex);
-  return _reason;
-}
-
-exit_code::value teardown_state::exit_status() const
-{
-  auto const first_reason = reason();
-  if (!first_reason) { return exit_code::failure; }
-  switch (*first_reason) {
-    case teardown_reason::shared_memory_unrecoverable:
-      return exit_code::shared_memory_unrecoverable;
-    case teardown_reason::task_managers_unavailable: return exit_code::task_managers_unavailable;
-  }
-  return exit_code::failure;
-}
-
-std::optional<std::runtime_error> teardown_state::error() const
-{
-  if (!has_begun()) { return std::nullopt; }
-  std::scoped_lock guard(_mutex);
-  return std::runtime_error(make_message(_reason, _cause));
-}
-
-void teardown_state::throw_error() const
-{
-  if (!has_begun()) { throw std::logic_error("Node teardown has not begun"); }
-  teardown_reason reason{};
-  std::string message;
-  {
-    std::scoped_lock guard(_mutex);
-    reason  = _reason;
-    message = make_message(_reason, _cause);
-  }
-  switch (reason) {
-    case teardown_reason::shared_memory_unrecoverable:
-      throw shared_memory_unrecoverable_error(message);
-    case teardown_reason::task_managers_unavailable: throw task_managers_unavailable_error(message);
-  }
-  throw std::logic_error("Unknown teardown reason");
+  auto first_cause = cause();
+  if (!first_cause) { return std::nullopt; }
+  return make_error(*first_cause);
 }
 
 void teardown_state::throw_if_begun()
 {
   if (!begin_if_poisoned("node manager")) { return; }
-  throw_error();
+  throw *error();
 }
 
 void teardown_state::throw_if_poisoned(std::string_view observer)
 {
   if (!is_shared_memory_poisoned()) { return; }
-  begin_and_throw(teardown_reason::shared_memory_unrecoverable,
-                  std::format("{}: {}", observer, shared_memory_poison_cause()));
+  throw begin(std::format("{}: {}", observer, shared_memory_poison_cause()));
 }
 
 void teardown_state::wait(std::stop_token const& token, std::chrono::milliseconds timeout)
@@ -254,8 +199,7 @@ arrow::Status teardown_gate::StartCall(arrow::flight::CallInfo const& info,
                                        std::shared_ptr<arrow::flight::ServerMiddleware>* middleware)
 {
   if (!_teardown.begin_if_poisoned("node manager")) { return arrow::Status::OK(); }
-  // Whatever the reason, the node is exiting and does not come back by itself, so the status is not
-  // `Unavailable`, which would invite the client to retry against it.
+  // The same status that a failed operation reports, see the node manager's Flight SQL service.
   return arrow::Status::UnknownError(_teardown.error()->what());
 }
 

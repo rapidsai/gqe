@@ -41,17 +41,14 @@ namespace qep {
 namespace {
 
 /** @brief Semantic QEP task families used to select pipeline-boundary normalization rules. */
-enum class task_family { fold, iterate, stateless_transform, stateful_transform };
+enum class task_family { fold, iterate, optional_transform, stateful_transform };
 
 /** @brief Classify a QEP task through its public visitor interface. */
 class task_family_visitor final : public qep_visitor {
  public:
   void visit(fold_task const&) override { family = task_family::fold; }
   void visit(iterate_task const&) override { family = task_family::iterate; }
-  void visit(stateless_transform_task const&) override
-  {
-    family = task_family::stateless_transform;
-  }
+  void visit(optional_transform_task const&) override { family = task_family::optional_transform; }
   void visit(stateful_transform_task const&) override { family = task_family::stateful_transform; }
 
   std::optional<task_family> family;
@@ -519,7 +516,7 @@ class normalizer {
       bool const has_breaker = std::ranges::any_of(
         predecessors, [](task const* predecessor) { return predecessor->is_pipeline_breaker(); });
       bool const read_all_predecessors =
-        (family == task_family::stateless_transform || family == task_family::fold) && has_breaker;
+        (family == task_family::optional_transform || family == task_family::fold) && has_breaker;
       std::size_t pipelined_predecessors = 0;
       for (auto const* predecessor : predecessors) {
         bool const is_pipelined      = !predecessor->is_pipeline_breaker();
@@ -530,7 +527,7 @@ class normalizer {
           case task_family::iterate:
             if (is_pipelined) { normalized_predecessor = ensure_writer_after(predecessor); }
             break;
-          case task_family::stateless_transform:
+          case task_family::optional_transform:
           case task_family::fold:
             if (!is_pipelined || read_all_predecessors) {
               normalized_predecessor = ensure_reader_after(predecessor);

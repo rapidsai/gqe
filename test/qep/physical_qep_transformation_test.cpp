@@ -47,7 +47,6 @@
 #include <gqe/qep/operator/hash_join.hpp>
 #include <gqe/qep/operator/intermediate_state_read.hpp>
 #include <gqe/qep/operator/intermediate_state_write.hpp>
-#include <gqe/qep/operator/join_materialization.hpp>
 #include <gqe/qep/operator/mark_join.hpp>
 #include <gqe/qep/operator/merge_sort.hpp>
 #include <gqe/qep/operator/mixed_semi_anti_join.hpp>
@@ -60,19 +59,10 @@
 #include <gqe/qep/pipeline_normalization.hpp>
 #include <gqe/qep/query_execution_plan.hpp>
 #include <gqe/qep/state.hpp>
-#include <gqe/storage/chunked_in_memory_reader.hpp>
-#include <gqe/storage/chunked_parquet_reader.hpp>
 #include <gqe/storage/chunked_parquet_writer.hpp>
-#include <gqe/storage/in_memory.hpp>
-#include <gqe/storage/in_memory_reference_iterate.hpp>
-#include <gqe/storage/in_memory_resolve.hpp>
-#include <gqe/storage/oneshot_in_memory_reader.hpp>
 #include <gqe/storage/oneshot_parquet_reader.hpp>
 #include <gqe/storage/parquet.hpp>
-#include <gqe/storage/parquet_reference_iterate.hpp>
-#include <gqe/storage/parquet_resolve.hpp>
 #include <gqe/storage/table_provider.hpp>
-#include <gqe_test/base_fixture.hpp>
 
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/table_utilities.hpp>
@@ -93,7 +83,6 @@
 #include <string>
 #include <string_view>
 #include <tuple>
-#include <typeinfo>
 #include <utility>
 #include <vector>
 
@@ -240,19 +229,6 @@ qep::task const* single_task_of_type(qep::query_execution_plan const& plan)
   return matches.empty() ? nullptr : matches.front();
 }
 
-/** @brief Check that a completed probe feeds the join materialization task. */
-qep::task const* join_materialization_after(qep::query_execution_plan const& plan,
-                                            qep::task const* probe)
-{
-  auto const* materialize = single_task_of_type<qep::join_materialization_task>(plan);
-  EXPECT_NE(materialize, nullptr);
-  if (materialize != nullptr) {
-    EXPECT_EQ(plan.predecessors(materialize), std::vector<qep::task const*>{probe});
-    EXPECT_EQ(plan.successors(probe), std::vector<qep::task const*>{materialize});
-  }
-  return materialize;
-}
-
 qep::pipeline_normalization_result lower_and_normalize(
   physical::relation* root, storage::table_provider const* table_provider)
 {
@@ -306,7 +282,7 @@ void verify_perfect_hash_join_lowering(physical::broadcast_policy policy,
   EXPECT_EQ(plan.predecessors(build_task), std::vector<qep::task const*>{materialized_input_task});
   EXPECT_EQ(plan.predecessors(probe_task),
             (std::vector<qep::task const*>{build_task, streaming_input_task}));
-  EXPECT_TRUE(plan.successors(join_materialization_after(plan, probe_task)).empty());
+  EXPECT_TRUE(plan.successors(probe_task).empty());
   EXPECT_TRUE(tasks_of_type<qep::gather_task>(plan).empty());
   EXPECT_TRUE(lowered.output_data_types.at(build_task).empty());
   EXPECT_EQ(lowered.output_data_types.at(probe_task), join.output_data_types());
@@ -370,7 +346,7 @@ void verify_hash_join_lowering(
   auto const* probe_read = *probe_read_it;
   EXPECT_EQ(plan.predecessors(build), std::vector<qep::task const*>{build_read});
   EXPECT_EQ(plan.predecessors(probe), (std::vector<qep::task const*>{build, probe_read}));
-  EXPECT_TRUE(plan.successors(join_materialization_after(plan, probe)).empty());
+  EXPECT_TRUE(plan.successors(probe).empty());
   EXPECT_TRUE(tasks_of_type<qep::gather_task>(plan).empty());
   EXPECT_TRUE(tasks_of_type<qep::perfect_hash_join_build_task>(plan).empty());
   EXPECT_TRUE(tasks_of_type<qep::perfect_hash_join_probe_task>(plan).empty());
@@ -445,7 +421,7 @@ void verify_equality_semi_anti_join_lowering(gqe::join_type_type join_type, bool
   ASSERT_NE(probe, nullptr);
   ASSERT_EQ(reads.size(), 2);
   EXPECT_TRUE(tasks_of_type<qep::gather_task>(plan).empty());
-  EXPECT_TRUE(plan.successors(join_materialization_after(plan, probe)).empty());
+  EXPECT_TRUE(plan.successors(probe).empty());
 
   auto const right_read_it = std::ranges::find_if(reads, [&](qep::task const* task) {
     return lowered.physical_relations.at(task) == right.get();
@@ -501,86 +477,6 @@ TEST(PhysicalQepTransformationTest, TracksThePhysicalRelationThatProducedEachTas
         ? static_cast<physical::relation const*>(read.get())
         : static_cast<physical::relation const*>(&filter);
     EXPECT_EQ(lowered.physical_relations.at(task), expected_relation);
-  }
-}
-
-class QepSourceReaderTest : public gqe::test::BaseFixture {};
-
-// Lowers a read under a filter for each reader and storage kind. A deferred read adds a resolver
-// after the source, and the filter consumes the resolver. Parquet reads are pruned, so a haystack
-// feeds the source; in-memory QEP reads don't support partition-column pruning.
-TEST_F(QepSourceReaderTest, LowersTheSelectedReader)
-{
-  map_table_provider in_memory;
-  in_memory.add_table("t",
-                      std::make_shared<storage::in_memory_table>(
-                        gqe::memory_kind::device{rmm::get_current_cuda_device()},
-                        std::vector<std::string>{"col_0", "col_1"},
-                        std::vector<cudf::data_type>{int64_type(), int64_type()},
-                        get_task_manager_ctx()));
-  auto const parquet = make_provider_with_parquet_table("t");
-  struct expected_read {
-    gqe::source_reader_type reader;
-    map_table_provider const* provider;
-    std::type_info const* source;
-    std::type_info const* resolve;
-  };
-  using reader = gqe::source_reader_type;
-  for (auto const& expected : std::vector<expected_read>{
-         {reader::oneshot, &in_memory, &typeid(storage::oneshot_in_memory_read_task), nullptr},
-         {reader::chunked, &in_memory, &typeid(storage::chunked_in_memory_read_task), nullptr},
-         {reader::deferred,
-          &in_memory,
-          &typeid(storage::in_memory_reference_iterate_task),
-          &typeid(storage::in_memory_resolve_task)},
-         {reader::oneshot, &parquet, &typeid(storage::oneshot_parquet_read_task), nullptr},
-         {reader::chunked, &parquet, &typeid(storage::chunked_parquet_read_task), nullptr},
-         {reader::deferred,
-          &parquet,
-          &typeid(storage::parquet_reference_iterate_task),
-          &typeid(storage::parquet_resolve_task)}}) {
-    SCOPED_TRACE(expected.source->name());
-    bool const pruned = expected.provider == &parquet;
-    std::vector<std::shared_ptr<gqe::expression>> needles{col_ref(0)};
-    auto read = pruned ? make_read("t",
-                                   2,
-                                   std::make_unique<gqe::in_predicate_expression>(needles, 0),
-                                   {make_read("t", 1, nullptr)})
-                       : make_read("t", 2, nullptr);
-    physical::filter_relation filter{read, {}, less_condition(0, 1), identity_indices(2)};
-    auto parameters          = gqe::make_optimization_parameters(true);
-    parameters.source_reader = expected.reader;
-    auto const lowered = make_physical_qep_transformation(&filter, expected.provider, parameters);
-    auto const& plan   = lowered.plan;
-
-    qep::task const* source  = nullptr;
-    qep::task const* resolve = nullptr;
-    for (auto const* task : plan.tasks()) {
-      if (lowered.physical_relations.at(task) != read.get()) continue;
-      auto const role = lowered.stable_keys.at(task).role;
-      if (role == qep::lowering_role::read) source = task;
-      if (role == qep::lowering_role::read_resolve) resolve = task;
-    }
-    ASSERT_NE(source, nullptr);
-    auto const& source_task = *source;
-    EXPECT_EQ(typeid(source_task), *expected.source);
-    auto const haystack_edge = plan.predecessors(source);
-    ASSERT_EQ(haystack_edge.size(), pruned ? 1 : 0);
-    if (pruned) {
-      EXPECT_NE(dynamic_cast<qep::gather_task const*>(haystack_edge.front()), nullptr);
-    }
-    if (expected.resolve != nullptr) {
-      ASSERT_NE(resolve, nullptr);
-      auto const& resolve_task = *resolve;
-      EXPECT_EQ(typeid(resolve_task), *expected.resolve);
-      EXPECT_EQ(plan.predecessors(resolve), std::vector<qep::task const*>{source});
-    } else {
-      EXPECT_EQ(resolve, nullptr);
-    }
-    auto const* filter_task = single_task_of_type<qep::filter_task>(plan);
-    ASSERT_NE(filter_task, nullptr);
-    EXPECT_EQ(plan.predecessors(filter_task),
-              std::vector<qep::task const*>{expected.resolve != nullptr ? resolve : source});
   }
 }
 
@@ -917,8 +813,7 @@ TEST(PhysicalQepTransformationTest, PerfectJoinFilterProjectReduceNeedsNoGather)
   auto const* filter_task  = single_task_of_type<qep::filter_task>(plan);
   auto const* project_task = single_task_of_type<qep::project_task>(plan);
   auto const* reduce       = single_task_of_type<qep::reduce_aggregate_task>(plan);
-  EXPECT_EQ(plan.predecessors(filter_task),
-            std::vector<qep::task const*>{join_materialization_after(plan, probe)});
+  EXPECT_EQ(plan.predecessors(filter_task), std::vector<qep::task const*>{probe});
   EXPECT_EQ(plan.predecessors(project_task), std::vector<qep::task const*>{filter_task});
   EXPECT_EQ(plan.predecessors(reduce), std::vector<qep::task const*>{project_task});
 }
@@ -950,8 +845,7 @@ TEST(PhysicalQepTransformationTest, PerfectJoinProjectGroupedAggregateNeedsNoGat
   auto const* probe        = single_task_of_type<qep::perfect_hash_join_probe_task>(plan);
   auto const* project_task = single_task_of_type<qep::project_task>(plan);
   auto const* partial      = single_task_of_type<qep::perfect_hash_partial_aggregate_task>(plan);
-  EXPECT_EQ(plan.predecessors(project_task),
-            std::vector<qep::task const*>{join_materialization_after(plan, probe)});
+  EXPECT_EQ(plan.predecessors(project_task), std::vector<qep::task const*>{probe});
   EXPECT_EQ(plan.predecessors(partial), std::vector<qep::task const*>{project_task});
 }
 
@@ -994,8 +888,7 @@ TEST(PhysicalQepTransformationTest, JoinFetchTopKGathersAtTerminalBoundary)
   auto const* probe      = single_task_of_type<qep::perfect_hash_join_probe_task>(plan);
   auto const* fetch_task = single_task_of_type<qep::fetch_task>(plan);
   auto const* top_k_task = single_task_of_type<qep::top_k_task>(plan);
-  EXPECT_EQ(plan.predecessors(fetch_task),
-            std::vector<qep::task const*>{join_materialization_after(plan, probe)});
+  EXPECT_EQ(plan.predecessors(fetch_task), std::vector<qep::task const*>{probe});
   EXPECT_EQ(plan.predecessors(top_k_task), std::vector<qep::task const*>{fetch_task});
   EXPECT_EQ(plan.predecessors(gathers.front()), std::vector<qep::task const*>{top_k_task});
 }
@@ -1016,8 +909,7 @@ TEST(PhysicalQepTransformationTest, JoinWriterGathersBeforeStorageBoundary)
   auto const* probe  = single_task_of_type<qep::hash_join_probe_task>(plan);
   auto const* gather = single_task_of_type<qep::gather_task>(plan);
   auto const* writer = single_task_of_type<storage::chunked_parquet_write_task>(plan);
-  EXPECT_EQ(plan.predecessors(gather),
-            std::vector<qep::task const*>{join_materialization_after(plan, probe)});
+  EXPECT_EQ(plan.predecessors(gather), std::vector<qep::task const*>{probe});
   EXPECT_EQ(plan.predecessors(writer), std::vector<qep::task const*>{gather});
 }
 
@@ -1046,263 +938,6 @@ INSTANTIATE_TEST_SUITE_P(SuccessorTopologies,
                          PhysicalQepChainedJoinTest,
                          ::testing::Values(true, false),
                          [](auto const& info) { return info.param ? "PerfectJoin" : "HashJoin"; });
-
-namespace {
-
-/** @brief Default optimization parameters with late materialization disabled. */
-gqe::optimization_parameters early_materialization_parameters()
-{
-  auto parameters                     = gqe::make_optimization_parameters(/*only_defaults=*/true);
-  parameters.use_late_materialization = false;
-  return parameters;
-}
-
-/**
- * @brief Expect `producer` to have exactly one successor, a gather of the same relation.
- *
- * @param role Lowering role the gather must carry.
- *
- * @return The gather, or null when the expectation fails.
- */
-qep::task const* expect_output_gather(
-  qep::physical_qep_transformation_result const& lowered,
-  qep::task const* producer,
-  qep::lowering_role role = qep::lowering_role::materialize_output)
-{
-  EXPECT_NE(producer, nullptr);
-  if (producer == nullptr) { return nullptr; }
-  auto const successors = lowered.plan.successors(producer);
-  EXPECT_EQ(successors.size(), 1);
-  if (successors.size() != 1) { return nullptr; }
-  auto const* gather = successors.front();
-  EXPECT_NE(dynamic_cast<qep::gather_task const*>(gather), nullptr);
-  EXPECT_EQ(lowered.stable_keys.at(gather).role, role);
-  EXPECT_EQ(lowered.physical_relations.at(gather), lowered.physical_relations.at(producer));
-  return gather;
-}
-
-}  // namespace
-
-TEST(PhysicalQepTransformationTest, LateMaterializationIsEnabledByDefault)
-{
-  EXPECT_TRUE(gqe::make_optimization_parameters(/*only_defaults=*/true).use_late_materialization);
-}
-
-TEST(PhysicalQepTransformationTest, EarlyMaterializationGathersFilterAfterItsProjection)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  auto read           = make_read("t", 2, nullptr);
-  physical::filter_relation filter{read, {}, less_condition(0, 1), {1}};
-
-  auto lowered =
-    make_physical_qep_transformation(&filter, &provider, early_materialization_parameters());
-  auto const& plan = lowered.plan;
-
-  ASSERT_EQ(tasks_of_type<qep::gather_task>(plan).size(), 1);
-  auto const* filter_task  = single_task_of_type<qep::filter_task>(plan);
-  auto const* project_task = single_task_of_type<qep::project_task>(plan);
-  EXPECT_EQ(plan.predecessors(project_task), std::vector<qep::task const*>{filter_task});
-  auto const* gather = expect_output_gather(lowered, project_task);
-  ASSERT_NE(gather, nullptr);
-  EXPECT_TRUE(plan.successors(gather).empty());
-  EXPECT_EQ(lowered.output_data_types.at(gather), filter.output_data_types());
-
-  // Normalization appends its own terminal gather, which is zero-copy for the early boundary's
-  // ordinary output.
-  auto normalized = qep::pipeline_normalization(
-    lowered.plan, lowered.output_data_types, lowered.stable_keys, lowered.physical_relations);
-  auto const* writer = single_task_of_type<qep::intermediate_state_write_task>(normalized.plan());
-  ASSERT_NE(writer, nullptr);
-  auto const writer_input = normalized.plan().predecessors(writer);
-  ASSERT_EQ(writer_input.size(), 1);
-  auto const terminal_input = normalized.plan().predecessors(writer_input.front());
-  ASSERT_EQ(terminal_input.size(), 1);
-  EXPECT_NE(dynamic_cast<qep::gather_task const*>(terminal_input.front()), nullptr);
-}
-
-TEST(PhysicalQepTransformationTest, EarlyMaterializationGathersIdentityProjectionFilter)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  auto read           = make_read("t", 2, nullptr);
-  physical::filter_relation filter{read, {}, less_condition(0, 1), {0, 1}};
-
-  auto lowered =
-    make_physical_qep_transformation(&filter, &provider, early_materialization_parameters());
-  auto const& plan = lowered.plan;
-
-  EXPECT_TRUE(tasks_of_type<qep::project_task>(plan).empty());
-  ASSERT_EQ(tasks_of_type<qep::gather_task>(plan).size(), 1);
-  auto const* gather = expect_output_gather(lowered, single_task_of_type<qep::filter_task>(plan));
-  ASSERT_NE(gather, nullptr);
-  EXPECT_EQ(lowered.output_data_types.at(gather), filter.output_data_types());
-}
-
-TEST(PhysicalQepTransformationTest, EarlyMaterializationGathersAggregateInputCondition)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  auto read           = make_read("t", 2, nullptr);
-  std::vector<std::pair<cudf::aggregation::Kind, std::unique_ptr<gqe::expression>>> values;
-  values.emplace_back(cudf::aggregation::SUM, col_ref(1));
-  physical::concatenate_aggregate_relation aggregate{
-    read,
-    {},
-    std::vector<std::unique_ptr<gqe::expression>>{},
-    std::move(values),
-    less_condition(0, 1)};
-
-  for (bool const is_late : {true, false}) {
-    auto parameters                     = early_materialization_parameters();
-    parameters.use_late_materialization = is_late;
-    auto lowered            = make_physical_qep_transformation(&aggregate, &provider, parameters);
-    auto const& plan        = lowered.plan;
-    auto const* filter_task = single_task_of_type<qep::filter_task>(plan);
-    auto const* reduce      = single_task_of_type<qep::reduce_aggregate_task>(plan);
-    if (is_late) {
-      EXPECT_TRUE(tasks_of_type<qep::gather_task>(plan).empty());
-      EXPECT_EQ(plan.predecessors(reduce), std::vector<qep::task const*>{filter_task});
-      continue;
-    }
-    // The gather materializes the aggregate's input, not its result.
-    auto const* gather =
-      expect_output_gather(lowered, filter_task, qep::lowering_role::materialize_input);
-    ASSERT_NE(gather, nullptr);
-    EXPECT_EQ(plan.predecessors(reduce), std::vector<qep::task const*>{gather});
-  }
-}
-
-TEST(PhysicalQepTransformationTest, EarlyMaterializationGathersNonTerminalTopK)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  auto read           = make_read("t", 2, nullptr);
-  auto top_k          = std::make_shared<physical::top_k_relation>(
-    read, 0, cudf::order::ASCENDING, cudf::null_order::AFTER, 0, 2);
-  physical::fetch_relation fetch{top_k, /*offset=*/0, /*count=*/1};
-
-  auto lowered =
-    make_physical_qep_transformation(&fetch, &provider, early_materialization_parameters());
-  auto const& plan = lowered.plan;
-
-  ASSERT_EQ(tasks_of_type<qep::gather_task>(plan).size(), 1);
-  auto const* gather = expect_output_gather(lowered, single_task_of_type<qep::top_k_task>(plan));
-  ASSERT_NE(gather, nullptr);
-  EXPECT_EQ(plan.predecessors(single_task_of_type<qep::fetch_task>(plan)),
-            std::vector<qep::task const*>{gather});
-}
-
-TEST(PhysicalQepTransformationTest, EarlyMaterializationKeepsOneTerminalTopKGather)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  auto read           = make_read("t", 2, nullptr);
-  physical::top_k_relation top_k{read, 0, cudf::order::DESCENDING, cudf::null_order::AFTER, 1, 2};
-
-  auto lowered =
-    make_physical_qep_transformation(&top_k, &provider, early_materialization_parameters());
-  auto const& plan = lowered.plan;
-
-  ASSERT_EQ(tasks_of_type<qep::gather_task>(plan).size(), 1);
-  auto const* gather = expect_output_gather(lowered, single_task_of_type<qep::top_k_task>(plan));
-  ASSERT_NE(gather, nullptr);
-  EXPECT_TRUE(plan.successors(gather).empty());
-}
-
-namespace {
-
-/**
- * @brief Expect early materialization to gather each join family's output exactly once.
- *
- * @tparam ExitTask Task type that terminates the join's lowering: the probe, or the residual
- *   filter of a mixed join.
- */
-template <typename ExitTask>
-void verify_early_join_gather(physical::broadcast_join_relation& join,
-                              storage::table_provider const* provider,
-                              gqe::optimization_parameters parameters)
-{
-  parameters.use_late_materialization = true;
-  auto const late = make_physical_qep_transformation(&join, provider, parameters);
-  EXPECT_TRUE(tasks_of_type<qep::gather_task>(late.plan).empty());
-
-  parameters.use_late_materialization = false;
-  auto const early = make_physical_qep_transformation(&join, provider, parameters);
-  ASSERT_EQ(tasks_of_type<qep::gather_task>(early.plan).size(), 1);
-  auto const* gather = expect_output_gather(early, single_task_of_type<ExitTask>(early.plan));
-  ASSERT_NE(gather, nullptr);
-  EXPECT_TRUE(early.plan.successors(gather).empty());
-  EXPECT_EQ(early.output_data_types.at(gather), join.output_data_types());
-}
-
-}  // namespace
-
-TEST(PhysicalQepTransformationTest, EarlyMaterializationGathersHashJoinOutput)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  auto join =
-    make_inner_join(make_read("t", 3, nullptr), make_read("t", 3, nullptr), 5, {4, 0, 4, 2}, false);
-  verify_early_join_gather<qep::hash_join_probe_task>(
-    *join, &provider, gqe::make_optimization_parameters(/*only_defaults=*/true));
-}
-
-TEST(PhysicalQepTransformationTest, EarlyMaterializationGathersPerfectHashJoinOutput)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  auto join =
-    make_inner_join(make_read("t", 3, nullptr), make_read("t", 3, nullptr), 5, {4, 0, 4, 2}, true);
-  auto parameters                  = gqe::make_optimization_parameters(/*only_defaults=*/true);
-  parameters.join_use_perfect_hash = true;
-  verify_early_join_gather<qep::perfect_hash_join_probe_task>(*join, &provider, parameters);
-}
-
-TEST(PhysicalQepTransformationTest, EarlyMaterializationGathersConditionalInnerJoinOutput)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  physical::broadcast_join_relation join{make_read("t", 3, nullptr),
-                                         make_read("t", 3, nullptr),
-                                         {},
-                                         gqe::join_type_type::inner,
-                                         less_condition(2, 4),
-                                         {4, 0, 4, 2},
-                                         physical::broadcast_policy::right,
-                                         gqe::unique_keys_policy::none,
-                                         false};
-  verify_early_join_gather<qep::conditional_inner_join_probe_task>(
-    join, &provider, gqe::make_optimization_parameters(/*only_defaults=*/true));
-}
-
-TEST(PhysicalQepTransformationTest, EarlyMaterializationGathersConditionalSemiJoinOutput)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  physical::broadcast_join_relation join{make_read("t", 3, nullptr),
-                                         make_read("t", 3, nullptr),
-                                         {},
-                                         gqe::join_type_type::left_semi,
-                                         less_condition(2, 4),
-                                         {2, 0, 2},
-                                         physical::broadcast_policy::right,
-                                         gqe::unique_keys_policy::right,
-                                         true};
-  auto parameters                  = gqe::make_optimization_parameters(/*only_defaults=*/true);
-  parameters.join_use_perfect_hash = true;
-  verify_early_join_gather<qep::conditional_semi_anti_join_probe_task>(join, &provider, parameters);
-}
-
-TEST(PhysicalQepTransformationTest, EarlyMaterializationGathersMixedJoinAfterResidualFilter)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  auto condition      = std::make_unique<gqe::logical_and_expression>(
-    std::shared_ptr<gqe::expression>{nulls_equal_condition(0, 2)},
-    std::shared_ptr<gqe::expression>{less_condition(1, 3)});
-  physical::broadcast_join_relation join{make_read("t", 2, nullptr),
-                                         make_read("t", 2, nullptr),
-                                         {},
-                                         gqe::join_type_type::inner,
-                                         std::move(condition),
-                                         {0, 3},
-                                         physical::broadcast_policy::right,
-                                         gqe::unique_keys_policy::none,
-                                         /*perfect_hashing=*/false};
-  verify_early_join_gather<qep::filter_join_indices_task>(
-    join, &provider, gqe::make_optimization_parameters(/*only_defaults=*/true));
-}
 
 TEST(PhysicalQepTransformationTest, EqualityLeftSemiJoinBuildsLogicalRight)
 {
@@ -1595,8 +1230,7 @@ TEST(PhysicalQepTransformationTest, MarkJoinHasDistinctStableKeysForInputsAndPha
       EXPECT_EQ(key.relation_id, 17);
       EXPECT_TRUE(join_tasks.emplace(key.role, task).second);
     }
-    // Late materialization is on by default, so the scan feeds a join materialization step.
-    ASSERT_EQ(join_tasks.size(), 5);
+    ASSERT_EQ(join_tasks.size(), 4);
     auto const* build_task = join_tasks.at(qep::lowering_role::join_build);
     auto const* probe_task = join_tasks.at(qep::lowering_role::join_probe);
     EXPECT_EQ(lowered.stable_keys.at(lowered.plan.predecessors(build_task).front()).relation_id,
@@ -1618,10 +1252,6 @@ TEST(PhysicalQepTransformationTest, MarkJoinHasDistinctStableKeysForInputsAndPha
     EXPECT_NE(
       dynamic_cast<qep::mark_join_scan_task const*>(join_tasks.at(qep::lowering_role::join_scan)),
       nullptr);
-    auto const* materialize_task = join_tasks.at(qep::lowering_role::join_materialize);
-    EXPECT_NE(dynamic_cast<qep::join_materialization_task const*>(materialize_task), nullptr);
-    EXPECT_EQ(lowered.plan.predecessors(materialize_task),
-              std::vector<qep::task const*>{join_tasks.at(qep::lowering_role::join_scan)});
     EXPECT_NO_THROW(
       std::ignore = qep::pipeline_normalization(
         lowered.plan, lowered.output_data_types, lowered.stable_keys, lowered.physical_relations));
@@ -2196,12 +1826,11 @@ TEST(PhysicalQepTransformationTest, BoundedHashAggregateRelationLowersToBuildAnd
 {
   auto const provider = make_provider_with_parquet_table("t");
   auto read           = make_read("t", 2, nullptr);
-  physical::bounded_hash_aggregate_relation aggregate(
-    read,
-    /*key_indices=*/{0},
-    /*values=*/{{cudf::aggregation::SUM, 1, gqe::nullability::nullable}},
-    /*group_count_bound=*/1000,
-    /*desired_load_factor=*/0.7);
+  physical::bounded_hash_aggregate_relation aggregate(read,
+                                                      /*key_indices=*/{0},
+                                                      /*values=*/{{cudf::aggregation::SUM, 1}},
+                                                      /*group_count_bound=*/1000,
+                                                      /*desired_load_factor=*/0.7);
 
   auto lowered     = make_physical_qep_transformation(&aggregate, &provider);
   auto const& plan = lowered.plan;
@@ -2237,11 +1866,10 @@ TEST(PhysicalQepTransformationTest, BoundedHashAggregateRelationConsumesFiltered
                                                 std::vector<std::shared_ptr<physical::relation>>{},
                                                 less_condition(0, 1),
                                                 identity_indices(2));
-  physical::bounded_hash_aggregate_relation aggregate(
-    filter,
-    /*key_indices=*/{0},
-    /*values=*/{{cudf::aggregation::SUM, 1, gqe::nullability::nullable}},
-    /*group_count_bound=*/1000);
+  physical::bounded_hash_aggregate_relation aggregate(filter,
+                                                      /*key_indices=*/{0},
+                                                      /*values=*/{{cudf::aggregation::SUM, 1}},
+                                                      /*group_count_bound=*/1000);
 
   auto lowered     = make_physical_qep_transformation(&aggregate, &provider);
   auto const& plan = lowered.plan;
@@ -2265,11 +1893,10 @@ TEST(PhysicalQepTransformationTest, BoundedHashAggregateRelationUnsupportedTypeT
   auto const provider   = make_provider_with_parquet_table("t");
   auto const float_type = cudf::data_type{cudf::type_id::FLOAT64};
   auto read             = make_read("t", 2, nullptr, {}, float_type);
-  physical::bounded_hash_aggregate_relation aggregate(
-    read,
-    /*key_indices=*/{0},
-    /*values=*/{{cudf::aggregation::SUM, 1, gqe::nullability::nullable}},
-    /*group_count_bound=*/1000);
+  physical::bounded_hash_aggregate_relation aggregate(read,
+                                                      /*key_indices=*/{0},
+                                                      /*values=*/{{cudf::aggregation::SUM, 1}},
+                                                      /*group_count_bound=*/1000);
 
   EXPECT_THROW(std::ignore = make_physical_qep_transformation(&aggregate, &provider),
                std::logic_error);
@@ -2281,11 +1908,10 @@ TEST(PhysicalQepTransformationTest, BoundedHashAggregateRelationLowersDecimalSum
   auto const provider     = make_provider_with_parquet_table("t");
   auto const decimal_type = cudf::data_type{cudf::type_id::DECIMAL64, -2};
   auto read               = make_read("t", 2, nullptr, {}, decimal_type);
-  physical::bounded_hash_aggregate_relation aggregate(
-    read,
-    /*key_indices=*/{0},
-    /*values=*/{{cudf::aggregation::SUM, 1, gqe::nullability::nullable}},
-    /*group_count_bound=*/1000);
+  physical::bounded_hash_aggregate_relation aggregate(read,
+                                                      /*key_indices=*/{0},
+                                                      /*values=*/{{cudf::aggregation::SUM, 1}},
+                                                      /*group_count_bound=*/1000);
 
   auto lowered     = make_physical_qep_transformation(&aggregate, &provider);
   auto const& plan = lowered.plan;
@@ -2305,7 +1931,7 @@ TEST(PhysicalQepTransformationTest, BoundedHashAggregateRelationLowersCountAll)
   physical::bounded_hash_aggregate_relation aggregate(
     read,
     /*key_indices=*/{0},
-    /*values=*/{{cudf::aggregation::COUNT_ALL, std::nullopt, gqe::nullability::nullable}},
+    /*values=*/{{cudf::aggregation::COUNT_ALL, std::nullopt}},
     /*group_count_bound=*/1000);
 
   auto lowered     = make_physical_qep_transformation(&aggregate, &provider);
@@ -2324,11 +1950,10 @@ TEST(PhysicalQepTransformationTest, BoundedHashAggregateRelationMultiKeyThrows)
 {
   auto const provider = make_provider_with_parquet_table("t");
   auto read           = make_read("t", 3, nullptr);
-  physical::bounded_hash_aggregate_relation aggregate(
-    read,
-    /*key_indices=*/{0, 1},
-    /*values=*/{{cudf::aggregation::SUM, 2, gqe::nullability::nullable}},
-    /*group_count_bound=*/1000);
+  physical::bounded_hash_aggregate_relation aggregate(read,
+                                                      /*key_indices=*/{0, 1},
+                                                      /*values=*/{{cudf::aggregation::SUM, 2}},
+                                                      /*group_count_bound=*/1000);
 
   EXPECT_THROW(std::ignore = make_physical_qep_transformation(&aggregate, &provider),
                std::logic_error);
@@ -2342,9 +1967,7 @@ TEST(PhysicalQepTransformationTest, BoundedHashAggregateRelationMultiValueThrows
   physical::bounded_hash_aggregate_relation aggregate(
     read,
     /*key_indices=*/{0},
-    /*values=*/
-    {{cudf::aggregation::SUM, 1, gqe::nullability::nullable},
-     {cudf::aggregation::MIN, 2, gqe::nullability::nullable}},
+    /*values=*/{{cudf::aggregation::SUM, 1}, {cudf::aggregation::MIN, 2}},
     /*group_count_bound=*/1000);
 
   EXPECT_THROW(std::ignore = make_physical_qep_transformation(&aggregate, &provider),
@@ -3071,116 +2694,4 @@ TEST(PhysicalQepTransformationTest, ConditionalInnerPredicatesMustReferenceBothI
                    std::logic_error);
     }
   }
-}
-
-TEST(PhysicalQepTransformationTest, JoinMaterializationFollowsResidualFilteringAndCanBeDisabled)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  auto predicate =
-    std::make_unique<gqe::logical_and_expression>(equal_condition(0, 2), less_condition(1, 3));
-  physical::broadcast_join_relation join{make_read("t", 2, nullptr),
-                                         make_read("t", 2, nullptr),
-                                         {},
-                                         gqe::join_type_type::inner,
-                                         std::move(predicate),
-                                         {0, 3},
-                                         physical::broadcast_policy::right};
-  auto parameters = gqe::make_optimization_parameters(true);
-  for (double threshold : {0.0, 0.1}) {
-    parameters.join_materialization_threshold = threshold;
-    auto lowered          = make_physical_qep_transformation(&join, &provider, parameters);
-    auto materializations = tasks_of_type<qep::join_materialization_task>(lowered.plan);
-    if (threshold == 0.0) {
-      EXPECT_TRUE(materializations.empty());
-    } else {
-      ASSERT_EQ(materializations.size(), 1);
-      auto const* residual = single_task_of_type<qep::filter_join_indices_task>(lowered.plan);
-      EXPECT_EQ(lowered.plan.predecessors(materializations.front()),
-                std::vector<qep::task const*>{residual});
-      EXPECT_TRUE(lowered.plan.successors(materializations.front()).empty());
-      EXPECT_EQ(lowered.stable_keys.at(materializations.front()).role,
-                qep::lowering_role::join_materialize);
-    }
-  }
-}
-
-TEST(PhysicalQepTransformationTest, SharedJoinConsumersUseOneJoinMaterialization)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  auto shared         = std::make_shared<physical::broadcast_join_relation>(
-    make_read("t", 2, nullptr),
-    make_read("t", 2, nullptr),
-    std::vector<std::shared_ptr<physical::relation>>{},
-    gqe::join_type_type::inner,
-    equal_condition(0, 2),
-    std::vector<cudf::size_type>{0, 1},
-    physical::broadcast_policy::right);
-  physical::broadcast_join_relation consumer{shared,
-                                             shared,
-                                             {},
-                                             gqe::join_type_type::inner,
-                                             equal_condition(0, 2),
-                                             {0, 3},
-                                             physical::broadcast_policy::right};
-  auto lowered          = make_physical_qep_transformation(&consumer, &provider);
-  auto materializations = tasks_of_type<qep::join_materialization_task>(lowered.plan);
-  ASSERT_EQ(materializations.size(), 2);
-  auto const it = std::ranges::find_if(materializations, [&](auto const* materialize) {
-    return lowered.physical_relations.at(materialize) == shared.get();
-  });
-  ASSERT_NE(it, materializations.end());
-  EXPECT_EQ(lowered.plan.successors(*it).size(), 2);
-  auto const predecessors = lowered.plan.predecessors(*it);
-  ASSERT_EQ(predecessors.size(), 1);
-  EXPECT_EQ(lowered.plan.successors(predecessors.front()), std::vector<qep::task const*>{*it});
-}
-
-TEST(PhysicalQepTransformationTest, EarlyMaterializationSkipsJoinMaterialization)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  physical::broadcast_join_relation join{make_read("t", 2, nullptr),
-                                         make_read("t", 2, nullptr),
-                                         {},
-                                         gqe::join_type_type::inner,
-                                         equal_condition(0, 2),
-                                         {0, 3},
-                                         physical::broadcast_policy::right};
-  auto const parameters = early_materialization_parameters();
-  ASSERT_GT(parameters.join_materialization_threshold, 0.0);
-  auto lowered = make_physical_qep_transformation(&join, &provider, parameters);
-  EXPECT_TRUE(tasks_of_type<qep::join_materialization_task>(lowered.plan).empty());
-}
-
-TEST(PhysicalQepTransformationTest, JoinMaterializationReceivesConfiguredThreshold)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  physical::broadcast_join_relation join{make_read("t", 2, nullptr),
-                                         make_read("t", 2, nullptr),
-                                         {},
-                                         gqe::join_type_type::inner,
-                                         equal_condition(0, 2),
-                                         {0, 3},
-                                         physical::broadcast_policy::right};
-  auto parameters                           = gqe::make_optimization_parameters(true);
-  parameters.join_materialization_threshold = 0.25;
-  auto lowered            = make_physical_qep_transformation(&join, &provider, parameters);
-  auto const* materialize = dynamic_cast<qep::join_materialization_task const*>(
-    single_task_of_type<qep::join_materialization_task>(lowered.plan));
-  ASSERT_NE(materialize, nullptr);
-  EXPECT_EQ(materialize->threshold(), 0.25);
-}
-
-TEST(PhysicalQepTransformationTest, CountOnlyJoinSkipsJoinMaterialization)
-{
-  auto const provider = make_provider_with_parquet_table("t");
-  physical::broadcast_join_relation join{make_read("t", 2, nullptr),
-                                         make_read("t", 2, nullptr),
-                                         {},
-                                         gqe::join_type_type::inner,
-                                         equal_condition(0, 2),
-                                         {},
-                                         physical::broadcast_policy::right};
-  auto lowered = make_physical_qep_transformation(&join, &provider);
-  EXPECT_TRUE(join.output_data_types().empty());
-  EXPECT_TRUE(tasks_of_type<qep::join_materialization_task>(lowered.plan).empty());
 }

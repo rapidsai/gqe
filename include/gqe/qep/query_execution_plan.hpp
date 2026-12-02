@@ -83,10 +83,10 @@ class qep_visitor {
  public:
   virtual ~qep_visitor() = default;
 
-  virtual void visit(stateless_transform_task const& t) = 0;
-  virtual void visit(fold_task const& t)                = 0;
-  virtual void visit(iterate_task const& t)             = 0;
-  virtual void visit(stateful_transform_task const& t)  = 0;
+  virtual void visit(optional_transform_task const& t) = 0;
+  virtual void visit(fold_task const& t)               = 0;
+  virtual void visit(iterate_task const& t)            = 0;
+  virtual void visit(stateful_transform_task const& t) = 0;
 };
 
 /**

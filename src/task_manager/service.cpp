@@ -24,42 +24,16 @@
 #include <gqe/rpc/serialization/uuid.hpp>
 #include <gqe/rpc/task_migration.hpp>
 #include <gqe/task_manager/owner_thread.hpp>
-#include <gqe/utility/fault_injection.hpp>
 #include <gqe/utility/logger.hpp>
 
 #include <nvshmemx.h>
 
 #include <format>
 #include <future>
-#include <thread>
 
 namespace gqe::task_manager {
 
 namespace {
-
-#ifdef GQE_ENABLE_FAULT_INJECTION
-/**
- * @brief Test-only fault injection that stalls an RPC handler on demand.
- *
- * If the trigger file named by the environment variable @p trigger_variable (see
- * `gqe/utility/fault_injection.hpp`) has a line for @p rank, this sleeps for the line's delay on
- * the gRPC handler thread. That is before the request is queued for the owner thread, so the rank
- * has neither checked for poisoning nor started the operation, has published nothing, and still
- * answers `HealthCheck`. The operation then runs normally. Tests use it to keep an RPC running past
- * the point where the node manager gives up on it, for example when its deadline expires or the
- * node tears down.
- *
- * The variables are `GQE_TEST_STALL_EXECUTE_PLAN_FILE` for `ExecutePlan` and
- * `GQE_TEST_STALL_REFRESH_STATS_FILE` for `RefreshStatsTables`.
- *
- * Compiled only with the CMake option `GQE_ENABLE_FAULT_INJECTION`, which is off by default.
- */
-void inject_stall_for_tests(char const* trigger_variable, int rank)
-{
-  auto const trigger = utility::fault_injection::find_trigger(trigger_variable, rank);
-  if (trigger) { std::this_thread::sleep_for(trigger->delay); }
-}
-#endif
 
 /**
  * @brief Status code for a request that arrives in the wrong state.
@@ -187,10 +161,6 @@ grpc::Status service::ExecutePlan(grpc::ServerContext* context,
     return status;
   }
 
-#ifdef GQE_ENABLE_FAULT_INJECTION
-  inject_stall_for_tests("GQE_TEST_STALL_EXECUTE_PLAN_FILE", _rank);
-#endif
-
   return run_on_owner("ExecutePlan", task_manager_state::ready, [&] {
     node_manager::respond_to_operation(*response, _rank, "ExecutePlan", [&] {
       auto const query_id = rpc::deserialize_uuid(request->query_id());
@@ -228,10 +198,6 @@ grpc::Status service::RefreshStatsTables(grpc::ServerContext* context,
       !status.ok()) {
     return status;
   }
-
-#ifdef GQE_ENABLE_FAULT_INJECTION
-  inject_stall_for_tests("GQE_TEST_STALL_REFRESH_STATS_FILE", _rank);
-#endif
 
   return run_on_owner("RefreshStatsTables", task_manager_state::ready, [&] {
     node_manager::respond_to_operation(*response, _rank, "RefreshStatsTables", [&] {
@@ -346,7 +312,6 @@ grpc::Status service::SetPeerInfo(grpc::ServerContext* context,
       GQE_LOG_INFO("Task manager rank {}: peer info set ({} peers)", _rank, request->peers_size());
     } catch (std::exception const& e) {
       response->set_success(false);
-      response->set_error_message(e.what());
       fail_stop(std::format("SetPeerInfo failed on rank {}: {}", _rank, e.what()));
     }
     return grpc::Status::OK;

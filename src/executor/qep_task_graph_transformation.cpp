@@ -206,16 +206,16 @@ class transform_visitor : public qep::qep_visitor {
     _state->outputs[&qep_task] = std::move(adapters);
   }
 
-  void visit(qep::stateless_transform_task const& qep_task) override
+  void visit(qep::optional_transform_task const& qep_task) override
   {
     auto const preds = _qep->predecessors(&qep_task);
     GQE_EXPECTS(!preds.empty(),
-                "qep_task_graph_transform: stateless_transform_task must have at least one "
+                "qep_task_graph_transform: optional_transform_task must have at least one "
                 "predecessor");
 
     // Each predecessor must satisfy two preconditions:
     //
-    //  1. It is pipelined, not a pipeline breaker. `stateless_transform_task` has no `initialize`,
+    //  1. It is pipelined, not a pipeline breaker. `optional_transform_task` has no `initialize`,
     //     so it has no materialized inputs; a breaker's result would have nowhere to go.
     //  2. It has the same number of partitions as the others. The predecessors' outputs are zipped
     //     chunk-wise (chunk i of each goes to one adapter, whose `next` horizontally concatenates
@@ -224,10 +224,10 @@ class transform_visitor : public qep::qep_visitor {
     for (auto const* pred : preds) {
       GQE_EXPECTS(
         !pred->is_pipeline_breaker(),
-        "qep_task_graph_transform: stateless_transform_task predecessors must be pipelined "
+        "qep_task_graph_transform: optional_transform_task predecessors must be pipelined "
         "(non-pipeline-breaker) inputs");
       GQE_EXPECTS(_state->outputs.at(pred).size() == num_partitions,
-                  "qep_task_graph_transform: stateless_transform_task predecessors must share the "
+                  "qep_task_graph_transform: optional_transform_task predecessors must share the "
                   "same number of partitions");
     }
 
@@ -243,14 +243,14 @@ class transform_visitor : public qep::qep_visitor {
       for (auto const* pred : preds) {
         deps.push_back(_state->outputs.at(pred)[chunk]);
       }
-      adapters.push_back(std::make_shared<stateless_transform_adapter_task>(
+      adapters.push_back(std::make_shared<optional_transform_adapter_task>(
         _state->ctx_ref,
         _state->current_task_id++,
         stage,
         std::move(deps),
-        qep::clone_qep_task_as<qep::stateless_transform_task>(qep_task)));
+        qep::clone_qep_task_as<qep::optional_transform_task>(qep_task)));
     }
-    GQE_LOG_TRACE("qep_task_graph_transform: lowered stateless_transform_task into {} adapter(s)",
+    GQE_LOG_TRACE("qep_task_graph_transform: lowered optional_transform_task into {} adapter(s)",
                   adapters.size());
     _state->outputs[&qep_task] = std::move(adapters);
   }
@@ -494,10 +494,6 @@ class transform_visitor : public qep::qep_visitor {
 std::unique_ptr<task_graph> qep_task_graph_transform(
   context_reference ctx_ref, qep::pipeline_normalization_result const& normalized)
 {
-  GQE_EXPECTS(ctx_ref._query_context->parameters.source_reader != source_reader_type::deferred,
-              "qep_task_graph_transform: source_reader=deferred is not supported by qep_task_graph",
-              std::invalid_argument);
-
   auto const& qep           = normalized.plan();
   auto const& metadata      = normalized.metadata();
   auto const& partition     = metadata.pipelines;

@@ -50,7 +50,6 @@
 #include <gqe/qep/operator/gather.hpp>
 #include <gqe/qep/operator/hash_aggregate.hpp>
 #include <gqe/qep/operator/hash_join.hpp>
-#include <gqe/qep/operator/join_materialization.hpp>
 #include <gqe/qep/operator/mark_join.hpp>
 #include <gqe/qep/operator/merge_sort.hpp>
 #include <gqe/qep/operator/mixed_semi_anti_join.hpp>
@@ -339,9 +338,6 @@ class qep_lowering_visitor : public physical::relation_visitor {
    * a terminal writer bridge after it. Add the sole explicit root gather here while leaving a
    * non-terminal Top-K indirect for facade-aware successors.
    *
-   * With `use_late_materialization` disabled, every Top-K output is already gathered at its
-   * relation, so the root ends in a `gather_task` and this function adds nothing.
-   *
    * @param[in] root Complete physical-plan root.
    */
   void lower_root(physical::relation* root)
@@ -398,18 +394,12 @@ class qep_lowering_visitor : public physical::relation_visitor {
     }
 
     auto const output_data_types = rel->output_data_types();
-    auto reader                  = tbl->readable_view()->get_read_pipeline(
-      _parameters.source_reader,
-      table_name,
-      _table_provider,
+    auto iterate                 = tbl->readable_view()->get_iterate_task(
       rel->column_names(),
       output_data_types,
       partition_column_idx,
       partial_filter != nullptr ? partial_filter->clone() : nullptr);
-    // References are opaque source coordinates. The resolver is the first task to emit columns.
-    auto const source_types = reader.resolve ? std::span<cudf::data_type const>{}
-                                             : std::span<cudf::data_type const>{output_data_types};
-    auto* read_ptr = add_task(std::move(reader.source), rel, source_types, lowering_role::read);
+    auto* read_ptr = add_task(std::move(iterate), rel, output_data_types, lowering_role::read);
 
     // Reads have no input dataflow by default. Pruned reads receive their haystack as the
     // single predecessor edge.
@@ -419,13 +409,7 @@ class qep_lowering_visitor : public physical::relation_visitor {
       _qep_builder->add_successor(haystack.terminal, read_ptr);
     }
 
-    task* terminal = read_ptr;
-    if (reader.resolve) {
-      terminal =
-        add_task(std::move(reader.resolve), rel, output_data_types, lowering_role::read_resolve);
-      _qep_builder->add_successor(read_ptr, terminal);
-    }
-    _result = {terminal, output_data_types};
+    _result = {read_ptr, output_data_types};
   }
 
   void visit(physical::filter_relation* rel) override
@@ -444,14 +428,15 @@ class qep_lowering_visitor : public physical::relation_visitor {
 
     // Insert a project task to compute non-identity expressions. The `filter_task` does not apply
     // `projection_indices`. As the project passes the filter's valid mask through, the result stays
-    // masked unless `materialize_if_early` gathers it.
+    // masked.
     auto const& projection_indices = rel->projection_indices();
     auto const child_column_count  = children[0]->output_data_types().size();
-    auto projected =
-      is_identity_projection(projection_indices, child_column_count)
-        ? filter_result
-        : lower_into_project(filter_result, projection_indices, rel->output_data_types(), rel);
-    _result = materialize_if_early(std::move(projected), rel);
+    if (is_identity_projection(projection_indices, child_column_count)) {
+      _result = filter_result;
+      return;
+    }
+
+    _result = lower_into_project(filter_result, projection_indices, rel->output_data_types(), rel);
   }
 
   void visit(physical::project_relation* rel) override
@@ -489,16 +474,14 @@ class qep_lowering_visitor : public physical::relation_visitor {
     //
     // The QEP unnests the filter as a
     // `filter_task` ahead of the aggregate. `reduce_aggregate_task` consumes the resulting masked
-    // logical relation natively, so no gather is inserted between them unless late
-    // materialization is disabled.
+    // logical relation natively, so no gather is inserted between them.
     auto* condition = rel->condition_unsafe();
     if (condition != nullptr) {
       GQE_EXPECTS(!contains_subquery(condition),
                   "physical_qep_transformation: aggregate input conditions containing "
                   "subquery_expression are not supported (unnest scalar subqueries into joins "
                   "upstream)");
-      child = materialize_if_early(
-        lower_into_filter(child, condition->clone(), rel), rel, lowering_role::materialize_input);
+      child = lower_into_filter(child, condition->clone(), rel);
     }
 
     // Lower scalar aggregate.
@@ -626,9 +609,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
 
     // The relation asserts the bounded lowering, so an unsupported type combination propagates
     // the operator's construction error instead of falling back.
-    auto const& [kind, value_index, value_nullability] = rel->values().front();
-    bounded_hash_aggregation const aggregation{
-      kind, value_index, /*argument_index=*/{}, value_nullability};
+    auto const& [kind, value_index] = rel->values().front();
+    bounded_hash_aggregation const aggregation{kind, value_index, /*argument_index=*/{}};
     auto build_task =
       rel->desired_load_factor().has_value()
         ? std::make_unique<bounded_hash_aggregate_build_task>(rel->key_indices().front(),
@@ -704,58 +686,10 @@ class qep_lowering_visitor : public physical::relation_visitor {
     auto* top_k_ptr = add_task(std::move(top_k), rel, output_data_types, lowering_role::top_k);
     _qep_builder->add_successor(child.terminal, top_k_ptr);
 
-    // See `lower_root` for the terminal Top-K boundary.
-    _result = materialize_if_early({top_k_ptr, output_data_types}, rel);
+    _result = {top_k_ptr, output_data_types};
   }
 
   void visit(physical::broadcast_join_relation* rel) override
-  {
-    auto joined = lower_broadcast_join(rel);
-    // Early materialization gathers the whole output, which already releases the join's inputs.
-    _result = _parameters.use_late_materialization
-                ? append_join_materialization(std::move(joined), rel)
-                : materialize_if_early(std::move(joined), rel);
-  }
-  void visit(physical::shuffle_join_relation*) override { throw_unsupported("shuffle_join"); }
-
-  /**
-   * @brief Append a `join_materialization_task` after a late-materialized broadcast join.
-   *
-   * The task follows residual filtering and precedes `lower`'s caching of the relation, so every
-   * consumer of a shared join reads one result. It is skipped when the threshold is zero and for
-   * count-only outputs.
-   *
-   * @param[in] upstream The lowered join output.
-   * @param[in] rel The broadcast join relation.
-   *
-   * @return `upstream`, or the join materialization task's result.
-   */
-  lowering_result append_join_materialization(lowering_result upstream,
-                                              physical::broadcast_join_relation* rel)
-  {
-    if (_parameters.join_materialization_threshold == 0.0 || upstream.output_data_types.empty()) {
-      return upstream;
-    }
-    auto* materialize_ptr = add_task(
-      std::make_unique<join_materialization_task>(_parameters.join_materialization_threshold),
-      rel,
-      upstream.output_data_types,
-      lowering_role::join_materialize);
-    _qep_builder->add_successor(upstream.terminal, materialize_ptr);
-    return {materialize_ptr, std::move(upstream.output_data_types)};
-  }
-
-  /**
-   * @brief Lower a broadcast join of any join family.
-   *
-   * Every join family ends here, so `visit` applies the early-materialization boundary once for
-   * all of them.
-   *
-   * @param[in] rel The broadcast join relation to lower.
-   *
-   * @return The join output, ending at its probe or residual-filter task.
-   */
-  lowering_result lower_broadcast_join(physical::broadcast_join_relation* rel)
   {
     auto const is_semi_anti = rel->join_type() == join_type_type::left_semi ||
                               rel->join_type() == join_type_type::left_anti;
@@ -885,7 +819,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
       _qep_builder->add_successor(build_input.terminal, build_ptr);
       _qep_builder->add_successor(build_ptr, probe_ptr);
       _qep_builder->add_successor(probe_input.terminal, probe_ptr);
-      return {probe_ptr, std::move(output_types)};
+      _result = {probe_ptr, std::move(output_types)};
+      return;
     }
 
     if (condition_analysis->keys.left.empty()) {
@@ -936,7 +871,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
       _qep_builder->add_successor(build_input.terminal, build_ptr);
       _qep_builder->add_successor(build_ptr, probe_ptr);
       _qep_builder->add_successor(probe_input.terminal, probe_ptr);
-      return {probe_ptr, std::move(output_types)};
+      _result = {probe_ptr, std::move(output_types)};
+      return;
     }
 
     bool const materialized_is_right = rel->policy() == physical::broadcast_policy::right;
@@ -1053,7 +989,8 @@ class qep_lowering_visitor : public physical::relation_visitor {
                             lowering_role::join_scan);
       _qep_builder->add_successor(build, scan);
       _qep_builder->add_successor(complete, scan);
-      return {scan, std::move(output_types)};
+      _result = {scan, std::move(output_types)};
+      return;
     }
 
     std::optional<mixed_join_candidate_layout> mixed_layout;
@@ -1200,8 +1137,9 @@ class qep_lowering_visitor : public physical::relation_visitor {
       gather_input = filter_ptr;
     }
 
-    return {gather_input, std::move(output_data_types)};
+    _result = {gather_input, std::move(output_data_types)};
   }
+  void visit(physical::shuffle_join_relation*) override { throw_unsupported("shuffle_join"); }
 
   /** @brief Lower a concatenate sort with an ordinary-table input boundary. */
   void visit(physical::concatenate_sort_relation* rel) override
@@ -1345,10 +1283,9 @@ class qep_lowering_visitor : public physical::relation_visitor {
   /**
    * @brief Append a `gather_task` at a boundary requiring an ordinary table.
    *
-   * Used for materialized reader haystacks, storage-writer and merge-sort inputs, terminal Top-K
-   * output, and the boundaries `materialize_if_early` adds. The operation is deliberately
-   * unconditional because lowering does not track logical-column representations. `gather_task` is
-   * zero-copy for ordinary and count-only input.
+   * Used for materialized reader haystacks, storage-writer and merge-sort inputs, and terminal
+   * Top-K output. The operation is deliberately unconditional because lowering does not track
+   * logical-column representations. `gather_task` is zero-copy for ordinary and count-only input.
    *
    * @param[in] upstream Lowered logical-relation input.
    * @param[in] physical_relation Physical relation responsible for an inserted gather.
@@ -1366,36 +1303,6 @@ class qep_lowering_visitor : public physical::relation_visitor {
       std::make_unique<gather_task>(), physical_relation, upstream.output_data_types, role);
     _qep_builder->add_successor(upstream.terminal, gather_ptr);
     return {gather_ptr, std::move(upstream.output_data_types)};
-  }
-
-  /**
-   * @brief Gather a masked or indirect result into an ordinary table when late materialization is
-   * off.
-   *
-   * With `use_late_materialization` disabled, lowering calls this at every point that can
-   * produce a valid mask or indirect columns:
-   *
-   * - a filter relation's output, after its projection, so dropped columns are not gathered;
-   * - an aggregate's input condition;
-   * - every Top-K output;
-   * - every broadcast-join exit.
-   *
-   * The gather is zero-copy for already-ordinary input. A consumer that requires an ordinary table
-   * still adds its own boundary gather, which is then zero-copy.
-   *
-   * @param[in] upstream Lowered result to materialize.
-   * @param[in] physical_relation Physical relation responsible for the inserted gather.
-   * @param[in] role Whether the gather materializes the relation's input or output.
-   *
-   * @return `upstream` when late materialization is enabled. Otherwise an ordinary-table result
-   *   ending at the inserted gather.
-   */
-  lowering_result materialize_if_early(lowering_result upstream,
-                                       physical::relation const* physical_relation,
-                                       lowering_role role = lowering_role::materialize_output)
-  {
-    if (_parameters.use_late_materialization) { return upstream; }
-    return gather_for_ordinary_boundary(std::move(upstream), physical_relation, role);
   }
 
   /**

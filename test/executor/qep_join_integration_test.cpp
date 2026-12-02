@@ -38,7 +38,6 @@
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
 
-#include <cstdint>
 #include <memory>
 #include <string>
 #include <tuple>
@@ -577,7 +576,7 @@ TEST_P(QepJoinSuccessorIntegrationTest, BoundedAggregateConsumesIndirectJoinOutp
         join,
         std::vector<cudf::size_type>{0},
         std::vector<physical::bounded_hash_aggregate_relation::value_type>{
-          {cudf::aggregation::SUM, 1, gqe::nullability::nullable}},
+          {cudf::aggregation::SUM, 1}},
         /*group_count_bound=*/16);
     }});
   auto table = qep::to_table_view(result);
@@ -633,69 +632,6 @@ TEST_P(QepJoinSuccessorIntegrationTest, FilterProjectReduceChainNormalizesFinalR
   ASSERT_TRUE(table.has_value());
   auto expected =
     make_table_from_columns(int64_column_wrapper{500}.release(), int64_column_wrapper{2}.release());
-  CUDF_TEST_EXPECT_TABLES_EQUAL(*table, expected->view());
-}
-
-TEST_P(QepJoinSuccessorIntegrationTest, FilterReduceConsumesMixedDirectIndirectJoinOutput)
-{
-  // Three of the 20 left rows match, so the left source falls below the threshold and is
-  // gathered. Every right row matches, so the right source stays indirect. Both hold whichever
-  // side is the build, and also if a read splits an input in two.
-  get_query_ctx()->parameters.use_late_materialization       = true;
-  get_query_ctx()->parameters.join_materialization_threshold = 0.5;
-
-  std::vector<int64_t> left_values(20);
-  std::vector<int64_t> left_keys(20);
-  std::vector<int64_t> left_payloads(20);
-  for (int64_t i = 0; i < 20; ++i) {
-    left_values[i]   = i + 1;
-    left_keys[i]     = i + 1;
-    left_payloads[i] = 100 * (i + 1);
-  }
-  std::vector<std::unique_ptr<cudf::table>> left_partitions;
-  left_partitions.push_back(make_table_from_columns(
-    int64_column_wrapper(left_values.begin(), left_values.end()).release(),
-    int64_column_wrapper(left_keys.begin(), left_keys.end()).release(),
-    int64_column_wrapper(left_payloads.begin(), left_payloads.end()).release()));
-  std::vector<std::unique_ptr<cudf::table>> right_partitions;
-  right_partitions.push_back(make_table_from_columns(int64_column_wrapper{7, 8, 9}.release(),
-                                                     int64_column_wrapper{150, 50, 400}.release(),
-                                                     int64_column_wrapper{1, 2, 3}.release()));
-
-  auto result = execute_join(
-    GetParam(),
-    "mixed_direct_indirect",
-    qep_join_execution_options{
-      .left_partitions    = std::move(left_partitions),
-      .right_partitions   = std::move(right_partitions),
-      .projection_indices = {0, 2, 4},
-      .transform_root     = [](std::shared_ptr<physical::relation> join,
-                           std::shared_ptr<physical::relation>,
-                           std::shared_ptr<physical::relation>) {
-        // left_payload < right_payload keeps join keys 1 and 3.
-        auto filtered = std::make_shared<physical::filter_relation>(
-          join,
-          std::vector<std::shared_ptr<physical::relation>>{},
-          std::make_unique<gqe::less_expression>(
-            std::make_shared<gqe::column_reference_expression>(1),
-            std::make_shared<gqe::column_reference_expression>(2)),
-          std::vector<cudf::size_type>{0, 1, 2});
-        std::vector<std::pair<cudf::aggregation::Kind, std::unique_ptr<gqe::expression>>> values;
-        values.emplace_back(cudf::aggregation::SUM,
-                            std::make_unique<gqe::column_reference_expression>(0));
-        values.emplace_back(cudf::aggregation::SUM,
-                            std::make_unique<gqe::column_reference_expression>(2));
-        return std::make_shared<physical::concatenate_aggregate_relation>(
-          filtered,
-          std::vector<std::shared_ptr<physical::relation>>{},
-          std::vector<std::unique_ptr<gqe::expression>>{},
-          std::move(values));
-      }});
-
-  auto table = qep::to_table_view(result);
-  ASSERT_TRUE(table.has_value());
-  auto expected =
-    make_table_from_columns(int64_column_wrapper{4}.release(), int64_column_wrapper{550}.release());
   CUDF_TEST_EXPECT_TABLES_EQUAL(*table, expected->view());
 }
 

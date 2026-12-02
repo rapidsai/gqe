@@ -56,6 +56,7 @@ class nvcomp_manager_adapter {
   static std::unique_ptr<nvcomp_manager_adapter> create_manager(
     gqe::compression::configuration const& config,
     gqe::compression_format comp_format,
+    gqe::decompression_backend decompression_backend,
     nvcompType_t data_type,
     cuda::stream_ref stream,
     rmm::device_async_resource_ref mr);

@@ -157,18 +157,16 @@ qep::state_container in_memory_reference_iterate_task::initialize(
                                 : std::optional<arrow::compute::Expression>{};
 
   auto pruning_results =
-    detail::evaluate_in_memory_pruning(_row_groups,
-                                       _column_indexes,
-                                       partial_filter,
-                                       ctx_ref._query_context->parameters.use_partition_pruning,
-                                       ctx_ref._query_context->parameters.zone_map_partition_size);
+    detail::prune_row_groups(_row_groups,
+                             partial_filter,
+                             _column_indexes,
+                             ctx_ref._query_context->parameters.use_partition_pruning);
 
   auto private_state = std::make_unique<reference_iterator_private>();
   if (_column_indexes.empty()) {
     private_state->count_only_rows = detail::checked_row_count(*pruning_results);
   } else {
-    // Pruning drops fully pruned row groups but preserves the input order, so a single forward
-    // cursor maps each surviving row-group pointer back to its table-level index.
+    // A single forward cursor maps each surviving row-group pointer back to its table-level index.
     private_state->work_items.reserve(pruning_results->size());
     std::size_t input_cursor = 0;
     for (auto& [row_group, pruning_result] : *pruning_results) {
@@ -177,8 +175,11 @@ qep::state_container in_memory_reference_iterate_task::initialize(
       }
       GQE_EXPECTS(input_cursor < _row_groups.size(),
                   "in_memory_reference_iterate_task: pruning returned an unknown row group");
+      GQE_EXPECTS(pruning_result.has_value(),
+                  "in_memory_reference_iterate_task: surviving row group must have a pruning "
+                  "result");
       private_state->work_items.emplace_back(_row_group_indexes[input_cursor],
-                                             std::move(pruning_result));
+                                             std::move(*pruning_result));
       ++input_cursor;
     }
   }

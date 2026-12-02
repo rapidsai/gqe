@@ -36,6 +36,7 @@
 #include <gqe/expression/binary_op.hpp>
 #include <gqe/expression/column_reference.hpp>
 #include <gqe/logical/utility.hpp>
+#include <gqe/optimizer/compression_plan.hpp>
 #include <gqe/physical/aggregate.hpp>
 #include <gqe/physical/bounded_hash_aggregate.hpp>
 #include <gqe/physical/fetch.hpp>
@@ -57,12 +58,18 @@
 #include <gqe/storage/writeable_view.hpp>
 #include <gqe/task_manager_context.hpp>
 #include <gqe/utility/cuda.hpp>
+#include <gqe/utility/error.hpp>
 #include <gqe/utility/helpers.hpp>
 #include <gqe/utility/linux.hpp>
 #include <gqe/utility/logger.hpp>
 #include <gqe/utility/thread_entry.hpp>
 
 #include <cudf/utilities/traits.hpp>
+
+#include <tbb/blocked_range.h>
+#include <tbb/parallel_for.h>
+#include <tbb/partitioner.h>
+#include <tbb/task_arena.h>
 
 #include <algorithm>
 #include <exception>
@@ -71,6 +78,7 @@
 #include <stack>
 #include <stdexcept>
 #include <thread>
+#include <vector>
 
 namespace gqe {
 
@@ -112,6 +120,46 @@ std::shared_ptr<task> task_graph_builder::concatenate(
     return concatenated_input;
   }
 }
+
+namespace {
+
+/**
+ * @brief Call `work(worker_idx)` for each `worker_idx` in `[0, num_workers)` on TBB's worker
+ * threads, and wait until all calls have returned.
+ *
+ * The threads are reused across stages and queries because RMM's pool memory resource keeps state
+ * per thread. Starting new threads for every stage made queries slower the longer the server ran.
+ *
+ * TBB may run several calls on one thread, including the calling thread, so a worker must never
+ * wait on a sibling that may not have started yet, as at a barrier. Waiting on a sibling that is
+ * already running, as with `std::call_once`, is fine. Each call must enter the device with
+ * `utility::enter_device_thread` before its first CUDA call. The caller must already have entered
+ * the same device, so that running a call on it does not change its state.
+ *
+ * @tparam Work Callable with the signature `void(std::size_t worker_idx)`.
+ *
+ * @param[in] num_workers Number of calls, and the maximum number of threads that run them.
+ * @param[in] work Callable to run. It must catch its own exceptions. An exception that escapes
+ * cancels the calls that have not started yet, and is rethrown in the calling thread.
+ */
+template <typename Work>
+void run_stage_workers(std::size_t num_workers, Work const& work)
+{
+  tbb::task_arena arena(static_cast<int>(num_workers));
+  arena.execute([&] {
+    // Grain size 1 with the simple partitioner makes every worker index its own TBB task.
+    tbb::parallel_for(
+      tbb::blocked_range<std::size_t>(0, num_workers, 1),
+      [&](tbb::blocked_range<std::size_t> const& range) {
+        for (auto worker_idx = range.begin(); worker_idx != range.end(); worker_idx++) {
+          work(worker_idx);
+        }
+      },
+      tbb::simple_partitioner{});
+  });
+}
+
+}  // namespace
 
 void execute_task_graph_single_gpu(context_reference ctx_ref,
                                    task_graph const* task_graph_to_execute)
@@ -168,54 +216,42 @@ void execute_task_graph_single_gpu(context_reference ctx_ref,
       }
       cudf::get_default_stream().sync();
     } else {
-      std::vector<std::thread> workers;
-      workers.reserve(num_workers);
       std::vector<std::exception_ptr> worker_exceptions(num_workers, nullptr);
 
-      for (std::size_t worker_idx = 0; worker_idx < num_workers; worker_idx++) {
+      run_stage_workers(num_workers, [&](std::size_t worker_idx) {
         auto& worker_exception = worker_exceptions[worker_idx];
+        try {
+          // This is a sanity check to ensure that workers set the same CUDA device as the main
+          // thread. The default is 0, but it can be changed elsewhere in the program (e.g.,
+          // gqe-python).
+          //
+          // Reference:
+          // https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-visible-devices
+          // https://developer.nvidia.com/blog/cuda-pro-tip-always-set-current-device-avoid-multithreading-bugs
+          utility::enter_device_thread(current_device);
+          for (std::size_t task_idx = worker_idx; task_idx < num_tasks_current_stage;
+               task_idx += num_workers) {
+            auto curr_task = utility::lock_or_throw(tasks_current_stage[task_idx]);
+            assert(curr_task->pipeline_ids().size() == 1);
 
-        workers.emplace_back([=, &tasks_current_stage, &worker_exception]() {
-          try {
-            // This is a sanity check to ensure that workers set the same CUDA device as the main
-            // thread. The default is 0, but it can be changed elsewhere in the program (e.g.,
-            // gqe-python).
-            //
-            // Reference:
-            // https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/environment-variables.html#cuda-visible-devices
-            // https://developer.nvidia.com/blog/cuda-pro-tip-always-set-current-device-avoid-multithreading-bugs
-            utility::enter_device_thread(current_device);
-            for (std::size_t task_idx = worker_idx; task_idx < num_tasks_current_stage;
-                 task_idx += num_workers) {
-              auto curr_task = utility::lock_or_throw(tasks_current_stage[task_idx]);
-              assert(curr_task->pipeline_ids().size() == 1);
-
-              // root task of a pipeline in a stage cannot belong to more than one pipeline
-              auto const root_task_pipeline_id = *(curr_task->pipeline_ids().cbegin());
-              GQE_LOG_TRACE("Executing pipeline {} from stage {}.",
-                            root_task_pipeline_id,
-                            curr_task->stage_id());
-              curr_task->execute();
-            }
-            cudf::get_default_stream().sync();
-          } catch (const std::exception& e) {
-            worker_exception = std::current_exception();
-            // Another worker's error may replace this one, so record poisoning now.
-            record_if_shared_memory_unrecoverable(worker_exception, "task graph worker");
-            GQE_LOG_ERROR("Error on worker {}: {}", worker_idx, e.what());
+            // root task of a pipeline in a stage cannot belong to more than one pipeline
+            auto const root_task_pipeline_id = *(curr_task->pipeline_ids().cbegin());
+            GQE_LOG_TRACE(
+              "Executing pipeline {} from stage {}.", root_task_pipeline_id, curr_task->stage_id());
+            curr_task->execute();
           }
-        });
-      }
-
-      for (auto& worker : workers)
-        worker.join();
+          cudf::get_default_stream().sync();
+        } catch (const std::exception& e) {
+          worker_exception = std::current_exception();
+          // Another worker's error may replace this one, so record poisoning now.
+          record_if_shared_memory_unrecoverable(worker_exception, "task graph worker");
+          GQE_LOG_ERROR("Error on worker {}: {}", worker_idx, e.what());
+        }
+      });
 
       // Handle exceptions thrown in the worker threads. The main thread
       // rethrows the first exception it encounters. The rethrown exception can
       // be caught by the external function calling GQE.
-      //
-      // All workers _must_ be joined before rethrowing an exception to avoid a
-      // "terminate called without an active exception" error!
       for (auto& exception : worker_exceptions) {
         if (exception != nullptr) { std::rethrow_exception(exception); }
       }
@@ -334,8 +370,6 @@ void execute_task_graph_multi_process(context_reference ctx_ref, task_graph cons
       task_manager_context->comm
         ->barrier_world();  // ensure all ranks have completed the current stage
     } else {
-      std::vector<std::thread> workers;
-      workers.reserve(num_workers);
       std::vector<std::exception_ptr> worker_exceptions(num_workers, nullptr);
       std::vector<task*> tasks_to_execute;
       for (auto& task : tasks_current_stage) {
@@ -346,10 +380,11 @@ void execute_task_graph_multi_process(context_reference ctx_ref, task_graph cons
         }
       }
 
-      for (std::size_t worker_idx = 0; worker_idx < num_workers; worker_idx++) {
-        auto& worker_exception = worker_exceptions[worker_idx];
-
-        workers.emplace_back([=, &tasks_to_execute, &worker_exception]() {
+      // Determine if this rank encountered an exception and propagate across ranks
+      std::exception_ptr stage_exception = nullptr;
+      try {
+        run_stage_workers(num_workers, [&](std::size_t worker_idx) {
+          auto& worker_exception = worker_exceptions[worker_idx];
           try {
             utility::enter_device_thread(task_manager_context->comm->device_id());
             for (std::size_t task_idx = worker_idx; task_idx < tasks_to_execute.size();
@@ -366,23 +401,24 @@ void execute_task_graph_multi_process(context_reference ctx_ref, task_graph cons
               curr_task->execute();
             }
             cudf::get_default_stream().sync();
-          } catch (const std::exception&) {
+          } catch (...) {
             worker_exception = std::current_exception();
             // Another worker's error may replace this one, so record poisoning now.
             record_if_shared_memory_unrecoverable(worker_exception, "task graph worker");
           }
         });
+      } catch (...) {
+        // Running the workers failed outside of a task. The other ranks still wait for this rank's
+        // error.
+        stage_exception = std::current_exception();
       }
 
-      for (auto& worker : workers)
-        worker.join();
-
-      // Determine if this rank encountered an exception and propagate across ranks
-      std::exception_ptr stage_exception = nullptr;
-      for (auto& exception : worker_exceptions) {
-        if (exception != nullptr) {
-          stage_exception = exception;
-          break;
+      if (stage_exception == nullptr) {
+        for (auto& exception : worker_exceptions) {
+          if (exception != nullptr) {
+            stage_exception = exception;
+            break;
+          }
         }
       }
 
@@ -465,16 +501,15 @@ void task_graph_builder::generate_task_graph_visitor::visit(physical::read_relat
                 task_parameters.end(),
                 [&]() -> storage::readable_view::task_parameters {
                   std::vector<std::shared_ptr<gqe::task>> subqueries;
-                  return {_builder->_current_task_id++,
-                          partial_filter ? partial_filter->clone() : nullptr,
-                          concatenated_subquery_task};
+                  return {_builder->_current_task_id++, concatenated_subquery_task};
                 });
 
   auto tasks = readable_view->get_read_tasks(std::move(task_parameters),
                                              _builder->_ctx_ref,
                                              _builder->_current_stage_id,
                                              std::move(column_names),
-                                             std::move(data_types));
+                                             std::move(data_types),
+                                             partial_filter ? partial_filter->clone() : nullptr);
 
   _generated_tasks.reserve(_generated_tasks.size() + tasks.size());
   std::move(tasks.begin(), tasks.end(), std::back_inserter(_generated_tasks));
@@ -509,13 +544,27 @@ void task_graph_builder::generate_task_graph_visitor::visit(physical::write_rela
 
   auto writeable_view = tbl->writeable_view();
 
-  std::vector<storage::writeable_view::task_parameters> task_parameters(input_tasks.size());
-  std::generate(
-    task_parameters.begin(),
-    task_parameters.end(),
-    [this, it = input_tasks.begin()]() mutable -> storage::writeable_view::task_parameters {
-      return {_builder->_current_task_id++, std::move(*it++)};
-    });
+  // A replayed plan names the units of a row group by the position of its input, which does not
+  // depend on the order the write tasks run in.
+  std::shared_ptr<optimizer::table_compression_plan const> compression_plan;
+  auto const& parameters = _builder->_ctx_ref._query_context->parameters;
+  if (!parameters.compression_format_plan_path.empty()) {
+    GQE_EXPECTS(parameters.auto_compression_selection,
+                "compression_format_plan_path needs auto_compression_selection",
+                std::invalid_argument);
+    compression_plan = std::make_shared<optimizer::table_compression_plan const>(
+      optimizer::compression_plan::read(parameters.compression_format_plan_path)
+        .table(relation->table_name(), column_names));
+  }
+
+  std::vector<storage::writeable_view::task_parameters> task_parameters;
+  task_parameters.reserve(input_tasks.size());
+  for (size_t row_group = 0; row_group < input_tasks.size(); ++row_group) {
+    task_parameters.push_back({.task_id          = _builder->_current_task_id++,
+                               .input            = std::move(input_tasks[row_group]),
+                               .row_group        = row_group,
+                               .compression_plan = compression_plan});
+  }
 
   if (!_builder->_write_statistics) {
     _builder->_write_statistics =

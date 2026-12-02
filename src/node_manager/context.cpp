@@ -26,9 +26,8 @@
 #include <boost/interprocess/permissions.hpp>
 #include <boost/interprocess/shared_memory_object.hpp>
 #include <cuda/memory_resource>
-#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/cuda_async_memory_resource.hpp>
 
-#include <numa.h>
 #include <sys/statvfs.h>
 
 #include <cerrno>
@@ -55,12 +54,26 @@ std::runtime_error creation_failure(std::exception const& cause)
     "Failed to create shared memory segment '{}': {}", shared_memory_name, cause.what()));
 }
 
+/**
+ * @brief Remove the shared memory object that a failed creation left behind.
+ *
+ * Otherwise the next start finds the shrunken object and reports another node manager.
+ */
+void remove_failed_segment() noexcept
+{
+  std::ignore = boost::interprocess::shared_memory_object::remove(shared_memory_name);
+}
+
 }  // namespace
 
-context::context(optimization_parameters params, segment_layout_policy_type policy)
+context::context(optimization_parameters params,
+                 segment_layout_policy_type policy,
+                 std::optional<cpu_set> const& shmem_nodes)
+  // The device resource frees in stream order, which the compression scratch of the load and write
+  // paths relies on.
   : task_manager_context(
       std::move(params),
-      cuda::mr::any_resource<cuda::mr::device_accessible>{rmm::mr::cuda_memory_resource{}})
+      cuda::mr::any_resource<cuda::mr::device_accessible>{rmm::mr::cuda_async_memory_resource{}})
 {
   // Create the IPC shared memory segment. This must happen before
   // get_table_memory_resource() which borrows the created mapping.
@@ -68,9 +81,14 @@ context::context(optimization_parameters params, segment_layout_policy_type poli
   constexpr int max_ram_percentage = 90;
   constexpr std::size_t one_mb     = 1024 * 1024;
 
+  // A segment bound to a node set must fit in those nodes, so only their memory counts. Check
+  // the set first, so an unusable one is reported as such rather than sizing the segment to 0.
+  check_node_set(policy, shmem_nodes);
+
   auto pool_bytes = _optimization_parameters.max_task_manager_memory;
   if (!pool_bytes) {
-    auto const cpu_numa_nodes = utility::cpu_bearing_numa_nodes();
+    auto const cpu_numa_nodes =
+      takes_node_set(policy) ? shmem_nodes.value() : utility::cpu_bearing_numa_nodes();
     if (cpu_numa_nodes.empty()) {
       throw std::runtime_error(
         "Cannot size the shared-memory pool: no permitted CPU-bearing NUMA nodes were found");
@@ -82,17 +100,9 @@ context::context(optimization_parameters params, segment_layout_policy_type poli
     }
     // f_bavail is in units of f_frsize per POSIX statvfs(3)
     auto shm_available = static_cast<std::size_t>(stat.f_bavail) * stat.f_frsize;
-    // Sum RAM over permitted CPU-bearing NUMA nodes.
-    std::size_t cpu_ram = 0;
-    for (int n = 0; n <= numa_max_node(); ++n) {
-      if (cpu_numa_nodes.contains(n)) {
-        auto const node_bytes = numa_node_size64(n, nullptr);
-        if (node_bytes < 0) {
-          throw std::runtime_error(std::format("Failed to get memory size for NUMA node {}", n));
-        }
-        cpu_ram += static_cast<std::size_t>(node_bytes);
-      }
-    }
+    // Sum RAM over the nodes the segment may be placed on. A bound segment cannot spill to other
+    // nodes, so it counts the memory that is free on its nodes, not their total.
+    auto const cpu_ram = utility::numa_node_memory(cpu_numa_nodes, takes_node_set(policy));
     auto max_shm_bytes = shm_available * max_shm_percentage / 100;
     auto max_ram_bytes = cpu_ram * max_ram_percentage / 100;
     pool_bytes         = std::min(max_shm_bytes, max_ram_bytes);
@@ -106,6 +116,8 @@ context::context(optimization_parameters params, segment_layout_policy_type poli
       max_ram_percentage);
   }
 
+  if (takes_node_set(policy)) { utility::check_numa_nodes_hold(pool_bytes.value(), *shmem_nodes); }
+
   try {
     // Restrict the segment to the creating user (owner read/write only): the task
     // managers we spawn share our uid and still attach, while other local
@@ -113,14 +125,17 @@ context::context(optimization_parameters params, segment_layout_policy_type poli
     boost::interprocess::permissions shm_permissions;
     shm_permissions.set_permissions(0600);
 
-    _shared_memory_segment = std::make_unique<shared_segment>(
-      gqe::create_only, shared_memory_name, pool_bytes.value(), policy, shm_permissions);
-    // The node manager owns this mapping, so shared_memory_segment() never attaches the poison
-    // flag for it. Attach it here to see flags set by other processes and to share its own.
-    // The base class destructor detaches it.
-    attach_shared_memory_poison_flag(*_shared_memory_segment);
+    _shared_memory_segment = std::make_unique<shared_segment>(gqe::create_only,
+                                                              shared_memory_name,
+                                                              pool_bytes.value(),
+                                                              policy,
+                                                              shmem_nodes,
+                                                              shm_permissions);
   } catch (std::system_error const& e) {
-    if (e.code() != std::errc::file_exists) { throw creation_failure(e); }
+    if (e.code() != std::errc::file_exists) {
+      remove_failed_segment();
+      throw creation_failure(e);
+    }
     throw std::runtime_error(
       std::format("Failed to create shared memory segment '{}': {}. "
                   "Is another node manager running? "
@@ -129,6 +144,7 @@ context::context(optimization_parameters params, segment_layout_policy_type poli
                   e.what(),
                   shared_memory_name));
   } catch (std::runtime_error const& e) {
+    remove_failed_segment();
     throw creation_failure(e);
   }
   GQE_LOG_INFO(

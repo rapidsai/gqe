@@ -23,7 +23,6 @@
 #include <gqe/node_manager/exit_code.hpp>
 #include <gqe/node_manager/fault_boundary.hpp>
 #include <gqe/node_manager/spawn.hpp>
-#include <gqe/node_manager/task_manager_group.hpp>
 #include <gqe/storage/segment_layout.hpp>
 #include <gqe/storage/shared_memory.hpp>
 #include <gqe/types.hpp>
@@ -35,7 +34,6 @@
 
 #include <atomic>
 #include <chrono>
-#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -76,7 +74,9 @@ struct configuration {
   gqe::storage_kind::type storage =
     gqe::storage_kind::shared_segment_memory{};  ///< Storage backend.
   gqe::segment_layout_policy_type shmem_policy =
-    gqe::default_shmem_policy;              ///< Arrangement of the shared memory segment.
+    gqe::default_shmem_policy;  ///< Arrangement of the shared memory segment.
+  std::optional<gqe::cpu_set>
+    shmem_nodes;  ///< NUMA nodes to bind the segment to, if the policy takes them.
   std::chrono::seconds query_timeout{600};  ///< gRPC deadline for ExecutePlan.
   gqe::optimization_parameters opt_params =
     gqe::make_optimization_parameters();  ///< Optimizer and execution parameters.
@@ -94,15 +94,9 @@ class log_stream_service;
  * Flight SQL client interaction is handled by @ref service.
  *
  * Once the shared memory is unrecoverable, the node manager tears the node down and exits with
- * @ref exit_code::shared_memory_unrecoverable. If the task managers cannot be started, also at
- * startup, after three attempts, it tears the node down too and exits with
- * @ref exit_code::task_managers_unavailable. The fault boundary (see
+ * @ref exit_code::shared_memory_unrecoverable. The fault boundary (see
  * gqe/node_manager/fault_boundary.hpp) detects the failure and holds the teardown state, and this
  * class stops the server and the task managers.
- *
- * Queries and statements run one at a time. One that waits for a restart of the task managers
- * therefore also holds back the ones behind it, including `SET` and the reading of session options,
- * until the replacement is ready or the node tears down.
  */
 class node_manager {
  public:
@@ -136,26 +130,6 @@ class node_manager {
   void cancel_in_flight_rpcs();
 
   /**
-   * @brief Register @p ctx so that @ref cancel_in_flight_rpcs can cancel its RPC, unless the Flight
-   * SQL server is already stopping or node teardown has begun.
-   *
-   * @ref stop_flight_server sets `_is_server_stopping` and cancels the registered RPCs under
-   * `_in_flight_mutex`, and this function checks the flag under the same mutex. An RPC is therefore
-   * either registered before the cancellation, and cancelled by it, or registered after it, and
-   * cancelled here before it is dispatched. A cancelled context makes its RPC fail as soon as it
-   * starts, so a handler that reaches this point after the server began stopping cannot hold
-   * `Shutdown()` for the RPC deadline.
-   *
-   * Teardown can begin before the monitor thread stops the server, for example while it brings up
-   * a group, so this checks for it too: an RPC is not dispatched once teardown has begun.
-   *
-   * @param ctx The context of an RPC that is about to be dispatched. It must stay alive until the
-   * caller has unregistered it.
-   * @param rank The rank the RPC is for. Only the test-only pause hook uses it.
-   */
-  void register_in_flight_rpc(grpc::ClientContext& ctx, int rank);
-
-  /**
    * @brief Cancel in-flight task-manager RPCs, then shut down the Flight SQL server if it has been
    * initialized.
    *
@@ -173,133 +147,51 @@ class node_manager {
   [[nodiscard]] arrow::Status stop_flight_server();
 
   /**
-   * @brief Spawn a new group of task managers and bootstrap NVSHMEM on it.
+   * @brief Spawn task manager subprocesses and bootstrap NVSHMEM.
    *
-   * Forks the task manager processes, waits for their gRPC servers to become reachable, then calls
-   * @ref gqe::node_manager::bootstrap_nvshmem to initialise the NVSHMEM collective. The group is
-   * `ready` when this returns, and is not installed. If any step fails, the processes of the new
-   * group are terminated before the exception propagates.
+   * Forks the task manager processes, waits for their gRPC servers to become
+   * reachable, then calls @ref gqe::node_manager::bootstrap_nvshmem to
+   * initialise the NVSHMEM collective.
    *
-   * Holds no node-manager lock, because a bootstrap can take minutes and dispatch must not wait
-   * for it.
-   *
-   * @return The new, `ready` group.
+   * @pre Caller must hold @c _task_manager_mutex.
    */
-  [[nodiscard]] std::shared_ptr<task_manager_group> start_group();
+  void launch_task_managers_unsafe();
 
   /**
-   * @brief Start a group, retrying a failed attempt with backoff.
+   * @brief Terminate all task managers and launch replacements.
    *
-   * Makes up to three attempts, one second apart and then two. In-process retries cover transient
-   * failures cheaply, and the loaded tables survive them, because the node manager owns the
-   * shared memory. If every attempt fails, node teardown begins with
-   * @ref teardown_reason::task_managers_unavailable, because a node manager without task managers
-   * serves nothing and staying up would hide the failure from a harness that restarts a dead
-   * server.
-   *
-   * Does not start a group if teardown has begun, including for poisoned shared memory, or if
-   * @p token is stopped.
-   *
-   * @param token Interrupts the wait between attempts.
-   * @return The new group, or nullptr if none was started.
+   * @pre Caller must hold @c _task_manager_mutex.
    */
-  [[nodiscard]] std::shared_ptr<task_manager_group> bring_up_group(std::stop_token const& token);
+  void restart_task_managers();
 
   /**
-   * @brief Make @p group the one that serves operations, and wake the operations waiting for it.
-   */
-  void install_group(std::shared_ptr<task_manager_group> group);
-
-  /**
-   * @brief Fail @p group after a rank-fatal error on it, then report the error.
+   * @brief Request a restart of all task managers after a rank-fatal error, then report it.
    *
    * A rank-fatal error can hide poisoning, so the poisoned flag in the segment is checked first.
-   * If it is set, node teardown begins instead, and the group is not failed.
+   * If it is set, node teardown begins instead, and no restart is requested.
    *
-   * Otherwise, this marks @p group `failed`, and the monitor thread replaces it. It is the group
-   * that the operation ran on, which is not necessarily the installed one: the monitor thread may
-   * have replaced it meanwhile, and the replacement must not be failed for an error on its
-   * predecessor. The caller holds @c _execute_mutex, so replacing the group here would make other
-   * operations wait for the whole restart. They wait for the replacement in
-   * @ref acquire_ready_group instead, without holding the mutex that this thread needs.
+   * Otherwise, this sets `_is_task_manager_restart_pending`, and the monitor thread performs the
+   * restart. The caller holds @c _execute_mutex, so restarting here would make other operations
+   * wait for the whole restart instead of being rejected.
    *
-   * @param group The group the operation ran on.
    * @param message The rank-fatal error.
    * @throws shared_memory_unrecoverable_error If the shared memory is poisoned.
    * @throws std::runtime_error With @p message otherwise.
    */
-  [[noreturn]] void restart_after_rank_fatal(task_manager_group& group, std::string message);
+  [[noreturn]] void restart_after_rank_fatal(std::string message);
 
-  /**
-   * @brief Terminate @p group because an operation on it did not finish on every rank, then throw.
-   *
-   * An operation has finished on a rank only when that rank has sent a response. A failed RPC on
-   * the node-manager side is not evidence that the rank stopped: after a deadline expires, the
-   * rank keeps executing. This covers an expired deadline, a transport failure, a stall, and
-   * the node manager's own cancellation.
-   *
-   * The group is killed before the caller releases `_execute_mutex`, so that the next operation
-   * never meets a rank that still runs this one, and the caller can recover the operation's table
-   * without a rank appending to it. The ranks get no grace period, because a rank that is stalled
-   * or still running the operation would use it to finish the operation. The monitor thread then
-   * starts the replacement, and operations wait for it.
-   *
-   * @param group The group the operation ran on.
-   * @param error The reason the operation did not finish.
-   * @throws task_manager_group_failed_error Always. Flight SQL clients get it as `Unavailable`.
-   */
-  [[noreturn]] void fail_group_unconfirmed(task_manager_group& group, std::string const& error);
-
-  /**
-   * @brief The monitor thread's loop: keep a ready task manager group, and tear the node down when
-   * that is impossible.
-   *
-   * Runs until @p token requests a stop or node teardown begins. Each pass first checks for
-   * poisoning that any process recorded in the shared-memory segment since the last pass, and for
-   * teardown that began elsewhere, including because no group could be started. If teardown has
-   * begun, it calls @ref stop_for_teardown and returns. Otherwise it calls
-   * @ref supervise_task_managers, which replaces a failed group. An exception from that call is
-   * logged and the pass is retried, because an exception that escaped this thread would call
-   * `std::terminate`. Between passes it sleeps for one second, in a wait that teardown and a stop
-   * request both interrupt.
-   *
-   * @param token Requests the loop to stop.
-   */
   void monitor_task_managers(std::stop_token token);
 
   /**
-   * @brief One monitor pass: replace the group if it has failed or a rank has exited.
+   * @brief Copy the task-manager channels for dispatch.
    *
-   * @param token Interrupts the wait between start attempts.
+   * Fails fast while a restart is pending, including while a restart attempt holds
+   * @c _task_manager_mutex.
+   *
+   * @throws std::runtime_error if a task-manager restart is pending, because the channels may then
+   *         point to a terminated or partially bootstrapped group.
    */
-  void supervise_task_managers(std::stop_token const& token);
-
-  /**
-   * @brief Stop the Flight SQL server for node teardown, on the monitor thread.
-   *
-   * Runs on the monitor thread rather than on the handler that began teardown, because
-   * `Shutdown()` waits for every in-progress handler to return. If stopping fails, `serve()` would
-   * never return, so this terminates the task managers, removes the shared memory, and exits the
-   * process with the teardown's exit status.
-   */
-  void stop_for_teardown();
-
-  /**
-   * @brief Return the group that serves operations, waiting for one if there is none.
-   *
-   * Waits while the group is being replaced, so that an operation that arrives during a restart
-   * runs once the new group is `ready` instead of failing. The wait is bounded by the start
-   * attempts: if they are exhausted, node teardown begins and this throws its error. Does not wait
-   * while holding any lock that the monitor thread needs.
-   *
-   * The caller keeps the returned group for the whole operation. It stays valid after it fails,
-   * and a replacement never changes it.
-   *
-   * @throws task_managers_unavailable_error or shared_memory_unrecoverable_error If node teardown
-   * has begun.
-   * @throws std::runtime_error If the Flight SQL server is stopping.
-   */
-  [[nodiscard]] std::shared_ptr<task_manager_group> acquire_ready_group();
+  [[nodiscard]] std::vector<std::shared_ptr<grpc::Channel>> snapshot_task_manager_channels();
 
   /**
    * @brief Execute a Substrait SELECT plan.
@@ -438,32 +330,38 @@ class node_manager {
   std::atomic<bool> _shutdown_started{false};
 
   /**
-   * @brief Protects @c _group.
+   * @brief Protects @c _task_manager_processes and @c _task_manager_channels.
    *
-   * Held only to read or replace the pointer, never across a start attempt or a termination. A
-   * start attempt can take minutes and a termination waits for processes, so holding it would make
-   * dispatch wait for them.
+   * The monitor thread may replace both vectors when restarting crashed task
+   * managers, and a Flight SQL handler thread may replace them when a rank
+   * reports a rank-fatal error, while Flight SQL handler threads read
+   * @c _task_manager_channels to dispatch queries. Without this mutex, a handler
+   * thread could read a partially-swapped channel vector during a restart.
    *
-   * Acquired by @ref install_group, @ref supervise_task_managers, @ref acquire_ready_group,
-   * @ref restart_after_rank_fatal and @ref shutdown.
+   * Acquired by @c serve() at startup, @c monitor_task_managers() on the
+   * monitor thread, @c snapshot_task_manager_channels() on Flight SQL handler
+   * threads before dispatch, and @c restart_after_rank_fatal() to request a
+   * restart on a rank-fatal error.
    */
   std::mutex _task_manager_mutex;
+  process_group _task_manager_processes;  ///< Guarded by @c _task_manager_mutex.
+  std::vector<std::shared_ptr<grpc::Channel>>
+    _task_manager_channels;  ///< Guarded by @c _task_manager_mutex.
 
   /**
-   * @brief The group that serves operations, or the one that failed and is being replaced.
+   * @brief Whether the task managers need a restart that has not succeeded yet.
    *
-   * Null until the first group is installed. A failed group stays here until its replacement is
-   * installed, so that dispatch waits for the replacement. Guarded by @c _task_manager_mutex.
+   * Set when a task manager exits or reports a fatal error, and cleared only once a restart
+   * succeeds. A failed restart leaves `_task_manager_channels` pointing to a terminated or
+   * partially bootstrapped group, so dispatch rejects new operations while this is set, and the
+   * monitor thread retries the restart.
+   *
+   * Written only under @c _task_manager_mutex. It is atomic so that
+   * `snapshot_task_manager_channels()` can also read it without the mutex: a restart attempt holds
+   * the mutex for its whole duration, and dispatch must reject operations during an attempt too,
+   * not only between attempts.
    */
-  std::shared_ptr<task_manager_group> _group;
-
-  /// Signalled when @c _group changes. Waiters also poll, because teardown and server stop do not
-  /// signal it.
-  std::condition_variable _group_cv;
-
-  /// Generation of the next group. Used by one thread at a time: the thread that serves at
-  /// startup, then the monitor thread, which starts after it.
-  std::uint64_t _next_generation = 0;
+  std::atomic<bool> _is_task_manager_restart_pending{false};
 
   /// Restarts crashed task managers, and tears the node down once teardown begins. Sleeps through
   /// @ref teardown_state::wait, which teardown and a stop request both interrupt.
@@ -478,15 +376,12 @@ class node_manager {
    * cancel outstanding RPCs. Without this mutex, a crash during registration
    * could corrupt the vector or miss an in-flight RPC.
    *
-   * Acquired by @ref register_in_flight_rpc and by the code that unregisters RPCs,
+   * Acquired by @c execute_on_task_managers() to register/unregister RPCs,
    * and by @c cancel_in_flight_rpcs() on the monitor thread and during
    * shutdown.
    */
   std::mutex _in_flight_mutex;
   std::vector<grpc::ClientContext*> _in_flight_rpcs;  ///< Guarded by @c _in_flight_mutex.
-  /// Set once by @ref stop_flight_server, under @c _in_flight_mutex so that it is ordered with the
-  /// registration of RPCs. Atomic so that @ref acquire_ready_group can also read it.
-  std::atomic<bool> _is_server_stopping{false};
 
   /**
    * @brief Serialises plan execution. @c gqe::catalog is unsynchronised; any

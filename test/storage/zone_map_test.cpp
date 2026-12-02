@@ -493,8 +493,9 @@ TEST(ZoneMapTest, aggregatePartitions)
 
 TEST(ZoneMapTest, aggregatePartitionsWithGap)
 {
-  // Input: 3 partitions, all unpruned, mirroring a candidate list from which pruned entries were
-  // filtered out. Partition 0 is separated from partitions 1
+  // Input: 3 partitions, all unpruned, mirroring the candidate list that
+  // pruning_result_t::split() feeds back into consolidate_partitions() after filtering out
+  // pruned entries (pruning.cpp:44-48, 122, 127). Partition 0 is separated from partitions 1
   // and 2 by a gap (rows [100,200) were pruned and removed upstream), but partitions 1 and 2
   // are themselves consecutive and share the same pruned state, so they should merge.
   std::vector<gqe::zone_map::partition> input = {
@@ -564,14 +565,8 @@ TEST(ZoneMapTest, serializeRoundTripPreservesNullCounts)
   std::filesystem::remove_all(zone_map_dir);
 
   ASSERT_NE(reloaded, nullptr);
-  // Select all rows, so that every partition is returned with its null counts.
-  expr_ptr partial_filter = std::make_shared<gqe::greater_equal_expression>(
-    std::make_shared<gqe::column_reference_expression>(0),
-    std::make_shared<gqe::literal_expression<int32_t>>(0));
-  auto zone_map_filter = gqe::zone_map_expression_transformer::transform(*partial_filter);
-  ASSERT_TRUE(zone_map_filter.has_value());
-  auto const expected = zone_map.evaluate(*zone_map_filter);
+  auto const expected = zone_map.partitions();
   ASSERT_EQ(expected.size(), 8);
   ASSERT_EQ(expected.front().null_counts.size(), 3);
-  EXPECT_EQ(reloaded->evaluate(*zone_map_filter), expected);
+  EXPECT_EQ(reloaded->partitions(), expected);
 }

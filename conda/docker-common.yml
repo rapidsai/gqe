@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+name: gqe
+channels:
+  - rapidsai
+  - conda-forge
+  - nvidia
+dependencies:
+  # No libxml2 pin: CUDA 13 NVSHMEM 3.7 needs libxml2 2.14+ (via libhwloc).
+  - libnuma
+  - numactl
+  - rust
+  - python=3.12
+  - cuda-cccl
+  - cuda-cudart
+  - cuda-cudart-dev
+  - cuda-cupti
+  - cuda-cupti-dev
+  - cuda-nvcc
+  - cuda-nvml-dev
+  - cuda-nvrtc-dev
+  - cuda-nvtx-dev
+  - cuda-version=13.4
+  - cuda-command-line-tools
+  - libcufile-dev
+  - cmake=4.4.3
+  # Arrow builds its own gflags when it cannot find one, and that copy declares
+  # cmake_minimum_required < 3.5, which CMake 4 rejects.
+  - gflags=2.3.1
+  - c-compiler
+  - cxx-compiler
+  - conda-pack
+  - clang-tools=20.1.8
+  # These two must always match; gqe-bench takes its protobuf
+  # runtime from here rather than declaring its own.
+  - libprotobuf=6.33.*
+  - protobuf=6.33.*
+  - libgrpc=1.78.1
+  # cuDF finds rapids_logger here rather than building it, so that the spdlog
+  # inside it stays hidden. scripts/build_libcudf.sh builds the rest of RAPIDS.
+  - rapids-logger=0.3.*
+  - pandas
+  - pyarrow==19.0.1
+  - pybind11=2.13.6
+  - libnvcomp-dev==5.2.0.10
+  - libnvjitlink-dev
+  # liblz4 for GQE's CPU compression path.
+  - lz4-c=1.10.0
+  - libnvshmem-static==3.7.2
+  - spdlog=1.15.3
+  - fmt=11.1.4
+  - tbb-devel
+  - libboost-devel=1.92.0
+  - pre-commit
+  - uv=0.10.4
+  - nccl

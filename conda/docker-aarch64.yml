@@ -1,0 +1,5 @@
+dependencies:
+  # Keep aligned with the Dockerfile base image's glibc.
+  # The image build verifies this match.
+  - sysroot_linux-aarch64==2.39
+  - gcc_linux-aarch64=14.*
